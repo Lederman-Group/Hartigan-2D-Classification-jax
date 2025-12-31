@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from kmeans_jax.kmeans import kmeans_random_init, run_kmeans
+from hartigan_2dclass.kmeans import kmeans_random_init, run_kmeans
 
 
 def lloyd_kmeans_numpy(data, init_centroids, max_iters=1000):

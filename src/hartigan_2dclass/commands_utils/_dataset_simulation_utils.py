@@ -159,7 +159,7 @@ def _simulate_relion_dataset(
     return relion_dataset
 
 
-@eqx.filter_vmap(in_axes = (0, None))
+@eqx.filter_vmap(in_axes=(0, None))
 def _make_particle_parameters(key: PRNGKeyArray, config: dict) -> ParticleParameterInfo:
     """
     WARNING: this function assumes the `config` has been validated
