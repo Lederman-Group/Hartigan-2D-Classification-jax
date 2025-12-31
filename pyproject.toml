@@ -1,0 +1,82 @@
+[project]
+name = "hartigan_2dclass"
+dynamic = ["version"]
+description = "Hartigan k-means clustering for cryo-EM 2D classification implemented in JAX."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+keywords = []
+authors = [
+  { name = "Author 1"},
+  { name = "Author 2"}
+]
+classifiers = [
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+  "jax",
+  "jaxlib",
+  "numpy",
+  "tqdm",
+  "jaxtyping",
+  "equinox",
+  "cryojax",
+  "pydantic",
+  "PyYAML"
+]
+
+[project.optional-dependencies]
+dev = [
+  "hatch",
+  "pytest",
+  "mypy",
+  "pre-commit",
+  "ruff",
+]
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.hooks.vcs]
+version-file = "src/hartigan_2dclass/hartigan_2dclass_version.py"
+
+[tool.hatch.build]
+include = [
+  "src/hartigan_2dclass"
+]
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "src/hartigan_2dclass",
+]
+
+
+[tool.ruff]
+extend-include = ["*.ipynb"]
+lint.fixable = ["I001", "F401"]
+line-length = 90
+lint.ignore = ["E402", "E721", "E731", "E741", "F722"]
+lint.select = ["E", "F", "I001"]
+src = ["src"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+extra-standard-library = ["typing_extensions"]
+lines-after-imports = 2
+order-by-type = false
+
+[tool.black]
+line-length = 90
+
+[tool.pyright]
+reportIncompatibleMethodOverride = true
+include = ["hartigan_2dclass", "tests"]
+
+
+[project.scripts]
+simulate_data = "hartigan_2dclass.commands.simulate_data:main_cli"
