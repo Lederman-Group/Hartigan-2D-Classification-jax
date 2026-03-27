@@ -65,6 +65,14 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
         False,
         description="If True, removes the in-plane rotation from the pose.",
     )
+    applies_noise: bool = Field(
+        True,
+        description="If True, noise will be added to the simulated images.",
+    )
+    applies_ctf: bool = Field(
+        True,
+        description="If True, CTF will be applied to the simulated images.",
+    )
 
     # Transfer Theory
     defocus_in_angstroms: Union[PositiveFloat, List[PositiveFloat]] = Field(

@@ -99,6 +99,8 @@ def simulate_relion_dataset(config: dict) -> RelionParticleStackDataset:
         mask=mask,
         noise_snr_range=config["noise_snr"],
         data_sign=config["data_sign"],
+        applies_noise=config["applies_noise"],
+        applies_ctf=config["applies_ctf"],
         overwrite=config["overwrite"],
         batch_size=config["batch_size_for_generation"],
     )
@@ -113,6 +115,8 @@ def _simulate_relion_dataset(
     mask: CircularCosineMask,
     noise_snr_range: List[Float],
     data_sign: Literal["dark-on-light", "light-on-dark"],
+    applies_noise: bool = True,
+    applies_ctf: bool = True,
     *,
     overwrite: bool = False,
     batch_size: int = 1,
@@ -132,7 +136,7 @@ def _simulate_relion_dataset(
 
     # Bundle arguments and write images
     data_sign_factor = -1.0 if data_sign == "dark-on-light" else 1.0
-    constant_args = (volume, mask, data_sign_factor)
+    constant_args = (volume, mask, data_sign_factor, applies_noise, applies_ctf)
     per_particle_args = (
         keys_per_image,
         snr_per_image,
@@ -147,7 +151,7 @@ def _simulate_relion_dataset(
 
     simulate_particle_stack(
         dataset=relion_dataset,
-        compute_image_fn=_simulate_image_with_white_gaussian_noise,
+        simulate_fn=_simulate_image_with_white_gaussian_noise,
         constant_args=constant_args,
         per_particle_args=per_particle_args,
         images_per_file=images_per_file,
@@ -206,7 +210,7 @@ def _make_particle_parameters(key: PRNGKeyArray, config: dict) -> ParticleParame
     # ... build the pose
     pose = cxs.EulerAnglePose.from_rotation_and_translation(rotation, offset_in_angstroms)
 
-    jax.lax.cond(
+    pose = jax.lax.cond(
         config["removes_in_plane_rotation"],
         lambda p: eqx.tree_at(lambda x: x.psi_angle, p, replace_fn=lambda x: x * 0.0),
         lambda p: p,
@@ -288,6 +292,8 @@ def _simulate_image_with_white_gaussian_noise(
         cxs.AbstractVolumeRepresentation,
         CircularCosineMask,
         float,
+        bool,
+        bool
     ],
     per_particle_args: Tuple[PRNGKeyArray, Float],
 ) -> Float[
@@ -311,19 +317,17 @@ def _simulate_image_with_white_gaussian_noise(
 
     """
     key_noise, snr = per_particle_args
-    volume, mask, data_sign = constant_args
+    volume, mask, data_sign, applies_noise, applies_ctf = constant_args
 
-    pose = jax.lax.cond(
-        isinstance(volume, cxs.FourierVoxelGridVolume),
-        lambda p: p.to_inverse_rotation(),
-        lambda p: p,
-        particle_parameters["pose"],
-    )
+    if applies_ctf:
+        transfer_theory = particle_parameters["transfer_theory"]
+    else:
+        transfer_theory = None
     image_model = cxs.make_image_model(
         volume,
         particle_parameters["image_config"],
-        pose,
-        particle_parameters["transfer_theory"],
+        particle_parameters["pose"],
+        transfer_theory=transfer_theory,
         signal_region=(mask.get() == 1),
         normalizes_signal=True,
     )
@@ -333,4 +337,8 @@ def _simulate_image_with_white_gaussian_noise(
         variance=1.0,
         signal_scale_factor=jnp.sqrt(snr),
     )
-    return data_sign * distribution.sample(key_noise)
+    if applies_noise:
+        simulated_image = distribution.sample(key_noise)
+    else:
+        simulated_image = distribution.compute_signal()
+    return data_sign * simulated_image
