@@ -1,7 +1,14 @@
-from ._rotation_op import RotateFFT as RotateFFT
+from ._assignments import (
+    BaseClusterAssigner as BaseClusterAssigner,
+    HartiganClusterAssigner as HartiganClusterAssigner,
+    LloydClusterAssigner as LloydClusterAssigner,
+)
+from ._centroids import CryoEMDataAveraging as CryoEMDataAveraging
 from ._grid_search import AngleGridSearch as AngleGridSearch
+from ._mask import MaskOperator as MaskOperator
+from ._rotation_op import RotateFFT as RotateFFT
 from .classifcation import (
-    Class2D as Class2D,
-    run_2dclass_hartigan_kmeans as run_2dclass_hartigan_kmeans,
-    run_2dclass_lloyd_kmeans as run_2dclass_lloyd_kmeans,
+    Abstract2DClassification as Abstract2DClassification,
+    Hartigan2DClassification as Hartigan2DClassification,
+    Lloyd2DClassification as Lloyd2DClassification,
 )

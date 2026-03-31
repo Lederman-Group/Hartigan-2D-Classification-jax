@@ -1,24 +1,27 @@
-from typing import Callable
-from typing_extensions import Literal
+from typing import Callable, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 
+from ._common_functions import KMeansSolution
 from ._hartigan import (
-    run_batched_hartigan_kmeans,
     run_hartigan_kmeans,
-    run_minibatch_hartigan_kmeans,
 )
 from ._init_methods import (
     kmeans_init_from_random_partition,
     kmeans_plusplus_init,
     kmeans_random_init,
 )
-from ._lederman import run_lederman_kmeans
 from ._lloyd import (
-    run_kmeans,
+    run_lloyd_kmeans,
 )
+
+
+CLUSTERING_FNS = {
+    "Hartigan": run_hartigan_kmeans,
+    "Lloyd": run_lloyd_kmeans,
+}
 
 
 class KMeans(eqx.Module):
@@ -26,9 +29,8 @@ class KMeans(eqx.Module):
     max_iter: int
     init_function: Callable
     clustering_function: Callable
+    algorithm: Literal["Hartigan", "Lloyd"]
     n_init: int = 1
-    algorithm_type: Literal["deterministic", "stochastic"]
-    batch_size: int | None = None
 
     def __init__(
         self,
@@ -37,10 +39,7 @@ class KMeans(eqx.Module):
         n_init: int,
         max_iter: int,
         init: Literal["random", "kmeans++", "random partition"],
-        algorithm: Literal[
-            "Hartigan", "Batched Hartigan", "Mini-batch Hartigan", "Lloyd", "Lederman"
-        ],
-        batch_size: int | None = None,
+        algorithm: Literal["Hartigan", "Lloyd"],
     ):
         """
         KMeans clustering class inspired by the scikit-learn API.
@@ -50,14 +49,13 @@ class KMeans(eqx.Module):
         - n_init: Number of times the algorithm will be run with different random seeds.
         - max_iter: Maximum number of iterations for a single run.
         - init: Method for initialization.
-            - "random": selects random data points as centroids.
-            - "kmeans++": initializes centroids using the k-means++ method.
-            - "random partition": initializes centroids by randomly partitioning
+            - "random": selects random data points as centers.
+            - "kmeans++": initializes centers using the k-means++ method.
+            - "random partition": initializes centers by randomly partitioning
                the data into clusters and averaging them.
         - algorithm: The clustering algorithm to use.
             - "Lloyd" uses the classic Lloyd's algorithm.
             - "Hartigan" uses the Hartigan's algorithm.
-            - "Batched Hartigan" uses a batched version of Hartigan's algorithm.
         """
         self.n_clusters = n_clusters
         self.max_iter = max_iter
@@ -72,37 +70,13 @@ class KMeans(eqx.Module):
         else:
             raise ValueError(f"Unknown init method: {init}")
 
-        if algorithm == "Hartigan":
-            self.clustering_function = run_hartigan_kmeans
-            self.algorithm_type = "deterministic"
-
-        elif algorithm == "Batched Hartigan":
-            self.clustering_function = run_batched_hartigan_kmeans
-            self.algorithm_type = "deterministic"
-
-        elif algorithm == "Lloyd":
-            self.clustering_function = run_kmeans
-            self.algorithm_type = "deterministic"
-
-        elif algorithm == "Lederman":
-            self.clustering_function = run_lederman_kmeans
-            self.algorithm_type = "deterministic"
-
-        elif algorithm == "Mini-batch Hartigan":
-            if batch_size is None:
-                raise ValueError("batch_size must be provided for Mini-batch Hartigan")
-            self.clustering_function = (
-                lambda data, init_centroids, key, max_iter: run_minibatch_hartigan_kmeans(
-                    data, init_centroids, key, batch_size, max_iter
-                )
-            )
-            self.algorithm_type = "stochastic"
-            self.batch_size = batch_size
-
-        else:
+        if algorithm not in ["Hartigan", "Lloyd"]:
             raise ValueError(f"Unknown clustering method: {algorithm}")
 
-    def fit(self, key, data, *, batch_size=None, output="best") -> dict:
+        self.clustering_function = CLUSTERING_FNS[algorithm]
+        self.algorithm = algorithm
+
+    def fit(self, key, data, *, batch_size=None, output="best") -> KMeansSolution:
         """
         Fit the KMeans model to the data.
 
@@ -114,7 +88,7 @@ class KMeans(eqx.Module):
             sequentially for each initialization.
 
         **Returns:**
-        - A dictionary containing the best centroids, labels, and loss from the
+        - A KMeansSolution object containing the best centers, labels, and loss from the
         `best` initialization, or all results if `output` is set to "all".
 
         **Example:**
@@ -134,42 +108,24 @@ class KMeans(eqx.Module):
         keys = jax.random.split(key, self.n_init)
         data = jnp.asarray(data)
 
-        if self.algorithm_type == "deterministic":
-            results = jax.lax.map(
-                lambda x: _run_deterministic_kmeans(
-                    x,
-                    data,
-                    self.init_function,
-                    self.clustering_function,
-                    self.n_clusters,
-                    self.max_iter,
-                ),
-                keys,
-                batch_size=batch_size,
-            )
-        elif self.algorithm_type == "stochastic":
-            results = jax.lax.map(
-                lambda x: _run_stochastic_kmeans(
-                    x,
-                    data,
-                    self.init_function,
-                    self.clustering_function,
-                    self.n_clusters,
-                    self.max_iter,
-                ),
-                keys,
-                batch_size=batch_size,
-            )
-        results["centroids"].block_until_ready()
+        results = jax.lax.map(
+            lambda x: _run_kmeans(
+                x,
+                data,
+                self.init_function,
+                self.clustering_function,
+                self.n_clusters,
+                jnp.asarray(self.max_iter),
+            ),
+            keys,
+            batch_size=batch_size,
+        )
+        results.centers.block_until_ready()
 
         if output == "best":
-            best_idx = jnp.argmin(results["loss"])
-            results = {
-                "centroids": results["centroids"][best_idx],
-                "labels": results["labels"][best_idx],
-                "loss": results["loss"][best_idx],
-                "n_iter": results["n_iter"][best_idx],
-            }
+            best_idx = jnp.argmin(results.loss)
+            results = jax.tree.map(lambda x: x[best_idx], results)
+
         elif output == "all":
             pass
         else:
@@ -178,29 +134,6 @@ class KMeans(eqx.Module):
         return results
 
 
-def _run_deterministic_kmeans(key, data, init_fn, clustering_fn, n_clusters, max_iter):
-    init_centroids, _ = init_fn(data, n_clusters, key)
-    centroids, labels, losses, counter = clustering_fn(data, init_centroids, max_iter)
-
-    return {
-        "centroids": centroids,
-        "labels": labels,
-        "loss": losses,
-        "n_iter": counter,
-    }
-
-
-def _run_stochastic_kmeans(key, data, init_fn, clustering_fn, n_clusters, max_iter):
-    key_init, key_run = jax.random.split(key)
-
-    init_centroids, _ = init_fn(data, n_clusters, key_init)
-    centroids, labels, losses, counter = clustering_fn(
-        data, init_centroids, key_run, max_iter
-    )
-
-    return {
-        "centroids": centroids,
-        "labels": labels,
-        "loss": losses,
-        "n_iter": counter,
-    }
+def _run_kmeans(key, data, init_fn, clustering_fn, n_clusters, max_iter):
+    init_centers, _ = init_fn(data, n_clusters, key)
+    return clustering_fn(data, init_centers, max_iter)

@@ -3,9 +3,10 @@ import cryojax.simulator as cxs
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Float, Int
+from jaxtyping import Array, Float, Int, Complex
 
 from ._rotation_op import RotateFFT
+from ._mask import MaskOperator
 
 
 class AngleGridSearch(eqx.Module):
@@ -15,19 +16,19 @@ class AngleGridSearch(eqx.Module):
     n_candidates: int
     n_rounds: int
     frequency_grid: Float[Array, " y_dim x_dim 2"]
-    mask: Float[Array, " y_dim x_dim"]
+    mask_operator: MaskOperator
 
     def __init__(
         self,
         image_config: cxs.BasicImageConfig,
-        mask: Float[Array, " y_dim x_dim"],
+        mask_operator: MaskOperator,
         base_res: int | Int[Array, ""] = 1,
         n_candidates: int = 6,
         n_rounds: int = 5,
     ):
         self.n_candidates = n_candidates
         self.n_rounds = n_rounds
-        self.mask = mask
+        self.mask_operator = mask_operator
         self.frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
         self.base_res = jnp.asarray(base_res)
         self.base_angles = jnp.rad2deg(grid_s1(resol=base_res))
@@ -39,9 +40,13 @@ class AngleGridSearch(eqx.Module):
         )
         return next_ind, next_angles, losses
 
-    def search(self, target_image, ref_image):
+    def search(self, target_image_fft, ref_image_fft):
         losses = loss_fn(
-            self.base_angles, target_image, ref_image, self.frequency_grid, self.mask
+            self.base_angles,
+            target_image_fft,
+            ref_image_fft,
+            self.frequency_grid,
+            self.mask_operator,
         )
 
         next_ind, next_angles = get_best_neighbors(
@@ -53,14 +58,22 @@ class AngleGridSearch(eqx.Module):
         curr_res = self.base_res + 1
         for i in range(self.n_rounds):
             losses = loss_fn(
-                next_angles, target_image, ref_image, self.frequency_grid, self.mask
+                next_angles,
+                target_image_fft,
+                ref_image_fft,
+                self.frequency_grid,
+                self.mask_operator,
             )
 
             next_ind, next_angles, losses = self.step(losses, next_ind, curr_res)
             curr_res += 1
 
         losses = loss_fn(
-            next_angles, target_image, ref_image, self.frequency_grid, self.mask
+            next_angles,
+            target_image_fft,
+            ref_image_fft,
+            self.frequency_grid,
+            self.mask_operator,
         )
         best_angle = next_angles[losses.argmax()]
         return best_angle
@@ -99,13 +112,17 @@ def get_best_neighbors(
 
 
 @eqx.filter_vmap(in_axes=(0, None, None, None, None))
-def loss_fn(angle, image1_fft, image2_fft, grid, mask):
-
-    # image2_fft = cxim.fftn(image2)
+def loss_fn(
+    angle: Float[Array, ""],
+    image1_fft: Complex[Array, " y_dim x_dim"],
+    image2_fft: Complex[Array, " y_dim x_dim"],
+    grid: Float[Array, " y_dim x_dim"],
+    mask_operator: MaskOperator,
+) -> Float[Array, ""]:
     rotation_op = RotateFFT(angle, grid, image1_fft.dtype, order=0)
     image1_rot_fft = rotation_op.mv(image1_fft)
-    image1_rot = cxim.ifftn(image1_rot_fft) * mask
-    image2 = cxim.ifftn(image2_fft) * mask
+    image1_rot = mask_operator.apply_to_real_image(cxim.ifftn(image1_rot_fft).real)
+    image2 = mask_operator.apply_to_real_image(cxim.ifftn(image2_fft).real)
 
     # crosscorr = image1_rot_fft * jnp.conj(image2_fft)
     # num = jnp.abs((cxim.ifftn(crosscorr))).max()
@@ -116,7 +133,5 @@ def loss_fn(angle, image1_fft, image2_fft, grid, mask):
     # return num / denom
 
     num = jnp.abs(jnp.sum(image1_rot * image2))
-    denom = jnp.sqrt(
-        jnp.sum(jnp.abs(image1_rot) ** 2) * jnp.sum(jnp.abs(image2) ** 2)
-    )
+    denom = jnp.sqrt(jnp.sum(jnp.abs(image1_rot) ** 2) * jnp.sum(jnp.abs(image2) ** 2))
     return num / denom
