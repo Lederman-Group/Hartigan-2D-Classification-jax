@@ -1,4 +1,3 @@
-import cryojax.simulator as cxs
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -30,17 +29,17 @@ class AngleGridSearch(eqx.Module):
         self.mask_operator = mask_operator
         self.coordinate_grid = coordinate_grid
         self.base_res = jnp.asarray(base_res)
-        self.base_angles = jnp.rad2deg(grid_s1(resol=base_res))
+        self.base_angles = jnp.rad2deg(_grid_s1(resol=base_res))
         self.base_indices = jnp.arange(len(self.base_angles))
 
     def step(self, losses, curr_ind, curr_res):
-        next_ind, next_angles = get_best_neighbors(
+        next_ind, next_angles = _get_best_neighbors(
             losses, curr_ind, n_candidates=self.n_candidates, curr_res=curr_res
         )
         return next_ind, next_angles, losses
 
     def search(self, target_image, ref_image):
-        losses = loss_fn(
+        losses = _loss_fn(
             self.base_angles,
             target_image,
             ref_image,
@@ -48,7 +47,7 @@ class AngleGridSearch(eqx.Module):
             self.mask_operator,
         )
 
-        next_ind, next_angles = get_best_neighbors(
+        next_ind, next_angles = _get_best_neighbors(
             losses,
             self.base_indices,
             n_candidates=self.n_candidates,
@@ -56,7 +55,7 @@ class AngleGridSearch(eqx.Module):
         )
         curr_res = self.base_res + 1
         for i in range(self.n_rounds):
-            losses = loss_fn(
+            losses = _loss_fn(
                 next_angles,
                 target_image,
                 ref_image,
@@ -67,7 +66,7 @@ class AngleGridSearch(eqx.Module):
             next_ind, next_angles, losses = self.step(losses, next_ind, curr_res)
             curr_res += 1
 
-        losses = loss_fn(
+        losses = _loss_fn(
             next_angles,
             target_image,
             ref_image,
@@ -78,14 +77,26 @@ class AngleGridSearch(eqx.Module):
         return best_angle
 
 
-def grid_s1(resol: Int[Array, ""]) -> Float[Array, " n_angles"]:
+@eqx.filter_jit
+@eqx.filter_vmap(in_axes=(0, None, None))
+@eqx.filter_vmap(in_axes=(None, 0, None))
+def search_for_best_angle(
+    target_image: Float[Array, " y_dim x_dim"],
+    ref_image: Float[Array, " y_dim x_dim"],
+    angle_grid_search: AngleGridSearch,
+):
+    return angle_grid_search.search(target_image, ref_image)
+
+
+
+def _grid_s1(resol: int |Int[Array, ""]) -> Float[Array, " n_angles"]:
     Npix = 6 * 2**resol
     dt = 2 * jnp.pi / Npix
     grid = jnp.arange(Npix) * dt + dt / 2
     return grid
 
 
-def get_neight_at_next_res(
+def _get_neight_at_next_res(
     curr_ind: Int[Array, " n_ind"], curr_res: Int[Array, ""]
 ) -> tuple[Int[Array, " n_ind 2"], Float[Array, " n_ind 2"]]:
     n_angles = 6 * 2 ** (curr_res + 1)
@@ -98,7 +109,7 @@ def get_neight_at_next_res(
     return next_ind, jnp.rad2deg(next_angles)
 
 
-def get_best_neighbors(
+def _get_best_neighbors(
     losses: Float[Array, " n_angles"],
     angle_indices: Int[Array, " n_angles"],
     n_candidates: int,
@@ -106,19 +117,18 @@ def get_best_neighbors(
 ) -> tuple[Int[Array, " n_neighs"], Float[Array, " n_neighs"]]:
     _, top_k_ind = jax.lax.top_k(losses, n_candidates)
     best_indices = angle_indices[top_k_ind]
-    next_indices, next_angles = get_neight_at_next_res(best_indices, curr_res)
+    next_indices, next_angles = _get_neight_at_next_res(best_indices, curr_res)
     return next_indices.flatten(), next_angles.flatten()
 
 
 @eqx.filter_vmap(in_axes=(0, None, None, None, None))
-def loss_fn(
+def _loss_fn(
     angle: Float[Array, ""],
     image1: Float[Array, " y_dim x_dim"],
     image2: Float[Array, " y_dim x_dim"],
     coordinate_grid: Float[Array, " y_dim x_dim"],
     mask_operator: MaskOperator,
 ) -> Float[Array, ""]:
-
     rotation_op = Rotate(angle, coordinate_grid, image2.dtype, order=0)
     image2_rot = mask_operator(rotation_op.mv(image2))
     image1_masked = mask_operator(image1)
