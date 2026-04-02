@@ -1,3 +1,5 @@
+from typing import Literal
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -6,7 +8,6 @@ from cryojax.coordinates import make_coordinate_grid
 from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 from tqdm import tqdm
-from typing import Literal
 
 from ._base_classes import AbstractMRA
 from ._grid_search import AngleGridSearch, search_for_best_angle
@@ -340,6 +341,7 @@ def _locally_update_carry(
         class_sizes=class_sizes,
     )
 
+
 @eqx.filter_jit
 def online_hartigan_step(
     carry: _OnlineHartiganCarry,
@@ -396,7 +398,6 @@ def online_hartigan_step(
         carry,
     )
     return eqx.tree_at(lambda x: x.old_assignments, carry, old_assignments)
-    
 
 
 def run_mra_hartigan_kmeans(
@@ -433,7 +434,8 @@ def run_mra_hartigan_kmeans(
         batch_size=n_images_in_parallel,
     )
 
-    # angles = jnp.zeros((images.shape[0], centroids.shape[0]))  # dummy angles for first iteration
+    # dummy angles for first iteration
+    # angles = jnp.zeros((images.shape[0], centroids.shape[0]))
     old_assignments = assignments.copy() - 1
 
     carry = _OnlineHartiganCarry(
@@ -457,6 +459,7 @@ def run_mra_hartigan_kmeans(
             angle_grid_search,
             n_images_in_parallel,
         )
+        print(carry.class_sizes)
 
         if jnp.all(carry.assignments == carry.old_assignments):
             break

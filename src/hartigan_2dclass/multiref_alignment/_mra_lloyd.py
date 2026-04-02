@@ -1,24 +1,22 @@
-import equinox as eqx
-import jax
-import jax.numpy as jnp
-import jax.random as jr
-from cryojax.jax_util import filter_bmap
-from cryojax.coordinates import make_coordinate_grid
-from jaxtyping import Array, Float, Int, PRNGKeyArray
-from tqdm import tqdm
 from typing import Literal
 
+import equinox as eqx
+import jax.numpy as jnp
+import jax.random as jr
+from cryojax.coordinates import make_coordinate_grid
+from cryojax.jax_util import filter_bmap
+from jaxtyping import Array, Float, Int, PRNGKeyArray
+from tqdm import tqdm
+
+from ._averaging import MRAAveraging
+from ._base_classes import AbstractMRA, BaseClusterAssigner
+from ._grid_search import AngleGridSearch, search_for_best_angle
+from ._init_strategies import kmeans_plusplus_init
 from ._jax_util import (
-    _compute_adj_mv,
     _compute_mv,
 )
 from ._mask import MaskOperator
-from ._rotation_op import Rotate
-from ._base_classes import BaseClusterAssigner, AbstractMRA
-from ._averaging import MRAAveraging
 
-from ._init_strategies import kmeans_plusplus_init
-from ._grid_search import AngleGridSearch, search_for_best_angle
 
 class LloydClusterAssigner(BaseClusterAssigner):
     """Class for assigning clusters in K-means clustering using Lloyd's algorithm."""
@@ -42,6 +40,7 @@ class LloydClusterAssigner(BaseClusterAssigner):
             self.mask_operator,
             n_images_in_parallel=n_images_in_parallel,
         )
+
 
 class LloydMRA(AbstractMRA):
     max_iters: int
@@ -144,6 +143,7 @@ class LloydMRA(AbstractMRA):
 
         return centers, assignments, n_iters
 
+
 def run_mra_lloyd_kmeans(
     images: Float[Array, "n_images y_dim x_dim"],
     angles: Float[Array, "n_images n_centroids"],
@@ -196,9 +196,6 @@ def run_mra_lloyd_kmeans(
     return centroids, assignments, n_iters
 
 
-
-
-
 ############# Assignment
 @eqx.filter_jit
 def _compute_lloyd_assignments(
@@ -207,7 +204,9 @@ def _compute_lloyd_assignments(
     @eqx.filter_vmap(in_axes=(0, 0, None))
     @eqx.filter_vmap(in_axes=(None, 0, 0))
     def _compute_distance(image, angle, centroid):
-        #diff_image = image - mask_operator(_compute_mv(angle, centroid, coordinate_grid))
+        # diff_image = (
+        # image - mask_operator(_compute_mv(angle, centroid, coordinate_grid))
+        # )
 
         rotated_centroid = mask_operator(_compute_mv(angle, centroid, coordinate_grid))
         num = jnp.abs(jnp.sum(image * rotated_centroid))
@@ -255,4 +254,3 @@ def _compute_final_classes(
     )
 
     return centroids, assignments
-

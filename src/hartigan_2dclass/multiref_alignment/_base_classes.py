@@ -1,4 +1,5 @@
 from typing import Literal
+
 import equinox as eqx
 from jaxtyping import Array, Float, PRNGKeyArray
 

@@ -1,3 +1,5 @@
+from typing import Literal
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -6,7 +8,6 @@ from cryojax.coordinates import make_coordinate_grid
 from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 from tqdm import tqdm
-from typing import Literal
 
 from ._averaging import MRAAveraging
 from ._base_classes import AbstractMRA, BaseClusterAssigner

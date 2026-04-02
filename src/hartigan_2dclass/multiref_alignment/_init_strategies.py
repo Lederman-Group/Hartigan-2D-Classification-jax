@@ -52,7 +52,9 @@ def kmeans_plusplus_init(
     @eqx.filter_vmap(in_axes=(0, 0, None))
     @eqx.filter_vmap(in_axes=(None, 0, 0))
     def _compute_distance(image, angle, centroid):
-        # diff_image = image - mask_operator(_compute_mv(angle, centroid, coordinate_grid))
+        # diff_image = (
+        # image - mask_operator(_compute_mv(angle, centroid, coordinate_grid))
+        # )
 
         rotated_centroid = _compute_mv(angle, centroid, coordinate_grid)
         num = jnp.abs(jnp.sum(image * rotated_centroid))

@@ -188,7 +188,6 @@ def _compute_assignments_hartigan(
     mask_op,
     n_images_in_parallel,
 ):
-
     cluster_population = jnp.bincount(assignments, length=n_clusters)
     scores = filter_bmap(
         lambda x: _compute_hartigan_score(

@@ -289,11 +289,7 @@ def _make_particle_parameters(key: PRNGKeyArray, config: dict) -> ParticleParame
 def _simulate_image_with_white_gaussian_noise(
     particle_parameters: ParticleParameterInfo,
     constant_args: Tuple[
-        cxs.AbstractVolumeRepresentation,
-        CircularCosineMask,
-        float,
-        bool,
-        bool
+        cxs.AbstractVolumeRepresentation, CircularCosineMask, float, bool, bool
     ],
     per_particle_args: Tuple[PRNGKeyArray, Float],
 ) -> Float[

@@ -83,9 +83,7 @@ class Rotate(eqx.Module, strict=True):
         """
         return self.operator.mv(image)
 
-    def adj_mv(
-        self, image: Float[Array, "y_dim x_dim"]
-    ) -> Float[Array, "y_dim x_dim"]:
+    def adj_mv(self, image: Float[Array, "y_dim x_dim"]) -> Float[Array, "y_dim x_dim"]:
         """Adjoint rotation of the input image in Fourier space.
 
         **Arguments:**
@@ -105,21 +103,17 @@ def _rotate_image(
     mode: str = "fill",
     cval: float | complex = 0.0,
 ) -> Float[Array, "y_dim x_dim"]:
-
     # Rotate the grid
-    rotation_matrix = _get_rotation_matrix(
-        rotation_angle, "object"
-    )
+    rotation_matrix = _get_rotation_matrix(rotation_angle, "object")
     rotated_grid = coordinate_grid @ rotation_matrix
     rotated_grid = rotated_grid + rotated_grid.shape[0] // 2
     # Interpolate at new coordinates
-    
+
     k_x, k_y = jnp.transpose(rotated_grid, axes=[2, 0, 1])
-    rotated_image = map_coordinates(
-        image, (k_y, k_x), order=order, mode=mode, cval=cval
-    )
+    rotated_image = map_coordinates(image, (k_y, k_x), order=order, mode=mode, cval=cval)
 
     return rotated_image
+
 
 def _get_rotation_matrix(angle, convention):
     if convention == "object":

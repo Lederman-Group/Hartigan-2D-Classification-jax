@@ -1,12 +1,12 @@
-from typing import Any, Literal
+from typing import Literal
 
 import equinox as eqx
 import jax.numpy as jnp
 import lineax as lx
-#from cryojax.experimental import make_linear_operator
-from cryojax.jax_util import FloatLike, NDArrayLike, make_linear_operator
+
+# from cryojax.experimental import make_linear_operator
+from cryojax.jax_util import FloatLike, make_linear_operator, NDArrayLike
 from cryojax.ndimage import map_coordinates
-from cryojax.rotations import SO2
 from jaxtyping import Array, Complex, Float
 
 
@@ -128,9 +128,7 @@ def _rotate_fourier_image(
     fourier_image_c = jnp.fft.fftshift(fourier_image, axes=shift_axes)
     frequency_grid_c = jnp.fft.fftshift(frequency_grid, axes=shift_axes)
     # Rotate the grid
-    rotation_matrix = _get_rotation_matrix(
-        rotation_angle, "object"
-    )
+    rotation_matrix = _get_rotation_matrix(rotation_angle, "object")
     rotated_grid = frequency_grid_c @ rotation_matrix
     # Interpolate at new coordinates
     logical_grid = _frequencies_to_indices(rotated_grid, False)
@@ -144,12 +142,14 @@ def _rotate_fourier_image(
 
     return rotated_image
 
+
 def _get_rotation_matrix(angle, convention):
     if convention == "object":
         angle *= -1.0
     angle = jnp.deg2rad(angle)
     c, s = jnp.cos(angle), jnp.sin(angle)
     return jnp.array([[c, -s], [s, c]])
+
 
 def _frequencies_to_indices(freqs, is_rfft):
     dim = freqs.shape[0]

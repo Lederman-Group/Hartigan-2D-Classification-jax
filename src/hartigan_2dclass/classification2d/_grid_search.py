@@ -3,10 +3,10 @@ import cryojax.simulator as cxs
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Float, Int, Complex
+from jaxtyping import Array, Complex, Float, Int
 
-from ._rotation_op import RotateFFT
 from ._mask import MaskOperator
+from ._rotation_op import RotateFFT
 
 
 class AngleGridSearch(eqx.Module):

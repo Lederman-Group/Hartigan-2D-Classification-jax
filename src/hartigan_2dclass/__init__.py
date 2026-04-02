@@ -1,6 +1,6 @@
 from . import (
-    kmeans as kmeans,
     classification2d as classification2d,
+    kmeans as kmeans,
     multiref_alignment as multiref_alignment,
 )
 from .hartigan_2dclass_version import __version__

@@ -88,8 +88,7 @@ def search_for_best_angle(
     return angle_grid_search.search(target_image, ref_image)
 
 
-
-def _grid_s1(resol: int |Int[Array, ""]) -> Float[Array, " n_angles"]:
+def _grid_s1(resol: int | Int[Array, ""]) -> Float[Array, " n_angles"]:
     Npix = 6 * 2**resol
     dt = 2 * jnp.pi / Npix
     grid = jnp.arange(Npix) * dt + dt / 2

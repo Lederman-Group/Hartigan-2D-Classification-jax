@@ -1,11 +1,11 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Float, Array
 from cryojax.jax_util import filter_bmap
+from jaxtyping import Array, Float
 
-from ._mask import MaskOperator
 from ._jax_util import _compute_adj_mv_batch
+from ._mask import MaskOperator
 
 
 class MRAAveraging(eqx.Module):
@@ -23,7 +23,7 @@ class MRAAveraging(eqx.Module):
     def __call__(self, images, angles, assignments, *, n_images_in_parallel=1):
         assigned_angles = angles[jnp.arange(images.shape[0]), assignments]
 
-        #print("Adjoint images")
+        # print("Adjoint images")
         adj_images = _compute_adj_mv_batch(
             assigned_angles,
             images,
@@ -31,7 +31,7 @@ class MRAAveraging(eqx.Module):
             batch_size=n_images_in_parallel,
         )
 
-        #print("Adjoint ctfs^2")
+        # print("Adjoint ctfs^2")
         denom_weights = _compute_adj_mv_batch(
             assigned_angles,
             jnp.ones(images.shape),
@@ -39,11 +39,9 @@ class MRAAveraging(eqx.Module):
             batch_size=n_images_in_parallel,
         )
 
-        #print("averaging")
+        # print("averaging")
         centroids, accum_denom_weights = filter_bmap(
-            lambda x: _compute_centroid(
-                adj_images, assignments, denom_weights, x
-            ),
+            lambda x: _compute_centroid(adj_images, assignments, denom_weights, x),
             xs=jnp.arange(self.n_clusters),
             batch_size=1,
         )

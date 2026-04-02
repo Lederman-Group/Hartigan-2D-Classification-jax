@@ -1,24 +1,20 @@
-from typing import Literal, Optional
-from typing_extensions import override
+from typing import Optional
 
-import numpy as np
+import cryojax.ndimage as cxim
+import cryojax.simulator as cxs
+import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-import jax
-import equinox as eqx
+import numpy as np
+from cryojax.jax_util import filter_bmap
+from cryospax import RelionParticleDataset
 from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 from tqdm import tqdm
 
-
-import cryojax.simulator as cxs
-from cryospax import RelionParticleDataset
-import cryojax.ndimage as cxim
-from cryojax.jax_util import filter_bmap
-
-from ._grid_search import RotateFFT, AngleGridSearch
-from ._mask import MaskOperator
-from ._assignments import LloydClusterAssigner, HartiganClusterAssigner
+from ._assignments import HartiganClusterAssigner, LloydClusterAssigner
 from ._centroids import CryoEMDataAveraging
+from ._grid_search import AngleGridSearch
+from ._mask import MaskOperator
 
 
 @eqx.filter_jit
