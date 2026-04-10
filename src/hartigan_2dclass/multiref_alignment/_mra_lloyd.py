@@ -75,7 +75,7 @@ class LloydMRA(AbstractMRA):
         subset_size = self.n_clusters * self.batch_size_per_class
         if subset_size < images.shape[0]:
             images_subset = jr.choice(
-                key_init,
+                key_data,
                 images,
                 (subset_size,),
                 replace=False,
@@ -87,31 +87,38 @@ class LloydMRA(AbstractMRA):
             coordinate_grid=coordinate_grid,
             mask_operator=mask_operator,
         )
-        kmeans_center = MRAAveraging(
+        kmeans_averaging = MRAAveraging(
             n_clusters=self.n_clusters,
             coordinate_grid=coordinate_grid,
             mask_operator=mask_operator,
         )
 
-        # initial_centroids = compute_random_initial_classes(
-        #     key_init,
-        #     images_subset,
-        #     self.n_clusters,
-        #     kmeans_center,
-        #     n_images_in_parallel=n_images_in_parallel,
-        # )
+        if init_method == "kmeans++":
+            initial_centroids = kmeans_plusplus_init(
+                images_subset,
+                self.n_clusters,
+                key_init,
+                self.angle_grid_search,
+                coordinate_grid=coordinate_grid,
+                n_images_in_parallel=n_images_in_parallel,
+            )
+        elif init_method == "random":
+            initial_centroids = jr.choice(
+                key_init, images_subset, (self.n_clusters,), replace=False
+            )
+        elif init_method == "random partition":
+            random_assignments = jr.randint(
+                key_init, (images_subset.shape[0],), 0, self.n_clusters
+            )
+            initial_centroids = kmeans_averaging(
+                images_subset,
+                jnp.zeros((images_subset.shape[0], self.n_clusters)),
+                random_assignments,
+                n_images_in_parallel=n_images_in_parallel,
+            )
 
-        # initial_centroids = jr.choice(
-        #     key_init, images_subset, (self.n_clusters,), replace=False
-        # )
-        initial_centroids = kmeans_plusplus_init(
-            images_subset,
-            self.n_clusters,
-            key_init,
-            self.angle_grid_search,
-            coordinate_grid=coordinate_grid,
-            n_images_in_parallel=n_images_in_parallel,
-        )
+        else:
+            raise ValueError(f"Invalid init_method: {init_method}")
 
         angles = filter_bmap(
             lambda x: search_for_best_angle(x, initial_centroids, self.angle_grid_search),
@@ -124,7 +131,7 @@ class LloydMRA(AbstractMRA):
             angles,
             initial_centroids,
             lloyd_assigner,
-            kmeans_center,
+            kmeans_averaging,
             max_iters=self.max_iters,
             angle_grid_search=self.angle_grid_search,
             n_images_in_parallel=n_images_in_parallel,
@@ -135,7 +142,7 @@ class LloydMRA(AbstractMRA):
             centers,
             assignments,
             lloyd_assigner,
-            kmeans_center,
+            kmeans_averaging,
             max_iters=self.max_iters,
             angle_grid_search=self.angle_grid_search,
             n_images_in_parallel=n_images_in_parallel,
@@ -149,14 +156,14 @@ def run_mra_lloyd_kmeans(
     angles: Float[Array, "n_images n_centroids"],
     initial_centroids: Float[Array, "n_centroids y_dim x_dim"],
     lloyd_assigner: LloydClusterAssigner,
-    kmeans_center: MRAAveraging,
+    kmeans_averaging: MRAAveraging,
     max_iters=100,
     angle_grid_search=None,
     *,
     n_images_in_parallel=1,
 ) -> tuple[Float[Array, "n_centroids y_dim x_dim"], Int[Array, " n_images"], int]:
     centroids = initial_centroids.copy()
-    # centroids = kmeans_center.mask_operator(centroids)
+    # centroids = kmeans_averaging.mask_operator(centroids)
 
     assignments = lloyd_assigner(
         images,
@@ -169,7 +176,7 @@ def run_mra_lloyd_kmeans(
 
     for _ in tqdm(range(max_iters)):
         n_iters += 1
-        centroids, _ = kmeans_center(
+        centroids, _ = kmeans_averaging(
             images,
             angles,
             assignments,
@@ -227,7 +234,7 @@ def _compute_final_classes(
     centers,
     assignments,
     loyd_assigner: LloydClusterAssigner,
-    kmeans_center: MRAAveraging,
+    kmeans_averaging: MRAAveraging,
     max_iters=100,
     angle_grid_search=None,
     *,
@@ -246,7 +253,7 @@ def _compute_final_classes(
         n_images_in_parallel=n_images_in_parallel,
     )
 
-    centroids, _ = kmeans_center(
+    centroids, _ = kmeans_averaging(
         images,
         angles,
         assignments,

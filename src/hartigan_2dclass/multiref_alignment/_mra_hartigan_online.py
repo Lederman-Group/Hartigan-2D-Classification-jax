@@ -59,7 +59,7 @@ class OnlineHartiganAveraging(eqx.Module):
         )
 
         # print("averaging")
-        centroids, accum_denom_weights = filter_bmap(
+        lhs_centroids, rhs_centroids = filter_bmap(
             lambda x: _compute_averaging_num_and_den(
                 adj_images, assignments, denom_weights, x
             ),
@@ -67,7 +67,7 @@ class OnlineHartiganAveraging(eqx.Module):
             batch_size=1,
         )
 
-        return centroids, accum_denom_weights
+        return lhs_centroids, rhs_centroids
 
 
 class OnlineHartiganMRA(AbstractMRA):
@@ -104,7 +104,7 @@ class OnlineHartiganMRA(AbstractMRA):
         subset_size = self.n_clusters * self.batch_size_per_class
         if subset_size < images.shape[0]:
             images_subset = jr.choice(
-                key_init,
+                key_data,
                 images,
                 (subset_size,),
                 replace=False,
@@ -148,15 +148,11 @@ class OnlineHartiganMRA(AbstractMRA):
         else:
             raise ValueError(f"Invalid init_method: {init_method}")
 
-        angles = filter_bmap(
-            lambda x: search_for_best_angle(x, initial_centroids, self.angle_grid_search),
-            xs=images_subset,
-            batch_size=n_images_in_parallel,
-        )
+        # dummy angles for first iteration
+        # angles = jnp.zeros((images_subset.shape[0], initial_centroids.shape[0]))
 
         centers, assignments, n_iters = run_mra_hartigan_kmeans(
             images_subset,
-            angles,
             initial_centroids,
             lloyd_assigner,
             kmeans_averaging,
@@ -240,7 +236,8 @@ def _compute_hartigan_score_single(
     centroid = mask_operator(_safe_divide(rhs_centroid, lhs_centroid))
 
     lhs_pert_centroid = lhs_centroid + sign * adj_op_eval
-    rhs_pert_centroid = rhs_centroid + sign * rotation_op.mv(image)
+    rhs_pert_centroid = rhs_centroid + sign * rotation_op.adj_mv(image)
+
     pert_centroid = mask_operator(
         _safe_divide(
             rhs_pert_centroid,
@@ -253,10 +250,22 @@ def _compute_hartigan_score_single(
         axis=(-2, -1),
     )
 
+    # jax.debug.print(
+    #     "lhs is nan: {lhs_nan}, diff is nan: {diff_nan}",
+    #     lhs_nan=jnp.isnan(jnp.sqrt(lhs_centroid)).any(),
+    #     diff_nan=jnp.isnan(centroid - pert_centroid).any(),
+    # )
+
     distance_to_perturbed = jnp.sum(
         jnp.abs(image - mask_operator(rotation_op.mv(pert_centroid))) ** 2,
         axis=(-2, -1),
     )
+
+    # jax.debug.print(
+    #     "pert. norm = {pert_norm}, dist to pert. = {dist_to_pert}",
+    #     pert_norm=perturbation_norm,
+    #     dist_to_pert=distance_to_perturbed,
+    # )
 
     hartigan_score = distance_to_perturbed + sign * perturbation_norm
 
@@ -275,18 +284,31 @@ def _compute_online_hartigan_score(
     coordinate_grid,
     mask_operator,
 ):
+    cond1 = centroid_idx == assignment
+    cond2 = cluster_population <= 1
+
+    # jax.debug.print(
+    #     "Computing Hartigan score for centroid "
+    #     "{centroid_idx} with population {population}. "
+    #     "Assignment: {assignment}, cond1: {cond1}, cond2: {cond2}",
+    #     centroid_idx=centroid_idx,
+    #     population=cluster_population,
+    #     assignment=assignment,
+    #     cond1=cond1,
+    #     cond2=cond2,
+    # )
     return jax.lax.cond(
-        jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
-        lambda _: (-1.0, lhs_centroid, rhs_centroid),
+        jnp.logical_and(cond1, cond2),
+        lambda _: (-jnp.inf, lhs_centroid, rhs_centroid),
         lambda _: _compute_hartigan_score_single(
-            image,
-            angle,
-            lhs_centroid,
-            rhs_centroid,
-            centroid_idx,
-            assignment,
-            coordinate_grid,
-            mask_operator,
+            image=image,
+            angle=angle,
+            lhs_centroid=lhs_centroid,
+            rhs_centroid=rhs_centroid,
+            centroid_idx=centroid_idx,
+            assignment=assignment,
+            coordinate_grid=coordinate_grid,
+            mask_operator=mask_operator,
         ),
         operand=None,
     )
@@ -303,29 +325,47 @@ def _locally_update_carry(
     images,
     angle_grid_search,
     mask_operator,
+    kmeans_averaging,
     n_images_in_parallel,
 ):
-    idx_to_update = jnp.array([old_assignment, new_assignment])
+    # idx_to_update = jnp.array([old_assignment, new_assignment])
     assignments = carry.assignments.at[i].set(new_assignment)
 
-    lhs_centroids = carry.lhs_centroids.at[idx_to_update].set(
-        pert_centroids_lhs[idx_to_update]
-    )
-    rhs_centroids = carry.rhs_centroids.at[idx_to_update].set(
-        pert_centroids_rhs[idx_to_update]
+    # lhs_centroids = carry.lhs_centroids.at[idx_to_update].set(
+    #     pert_centroids_lhs[idx_to_update]
+    # )
+    # rhs_centroids = carry.rhs_centroids.at[idx_to_update].set(
+    #     pert_centroids_rhs[idx_to_update]
+    # )
+
+    # upd_centroids = mask_operator(
+    #     _safe_divide(rhs_centroids[idx_to_update], lhs_centroids[idx_to_update])
+    # )
+
+    # upd_angles = filter_bmap(
+    #     lambda x: search_for_best_angle(x, upd_centroids, angle_grid_search),
+    #     xs=images,
+    #     batch_size=n_images_in_parallel,
+    # )
+
+    # angles = carry.angles.at[:, idx_to_update].set(upd_angles)
+
+    lhs_centroids, rhs_centroids = kmeans_averaging(
+        images,
+        carry.angles,
+        assignments,
+        n_images_in_parallel=n_images_in_parallel,
     )
 
-    upd_centroids = mask_operator(
-        _safe_divide(rhs_centroids[idx_to_update], lhs_centroids[idx_to_update])
-    )
-
-    upd_angles = filter_bmap(
-        lambda x: search_for_best_angle(x, upd_centroids, angle_grid_search),
+    angles = filter_bmap(
+        lambda x: search_for_best_angle(
+            x,
+            mask_operator(_safe_divide(rhs_centroids, lhs_centroids)),
+            angle_grid_search,
+        ),
         xs=images,
         batch_size=n_images_in_parallel,
     )
-
-    angles = carry.angles.at[:, idx_to_update].set(upd_angles)
 
     # angles = carry.angles
 
@@ -348,6 +388,7 @@ def online_hartigan_step(
     images,
     coordinate_grid,
     mask_operator,
+    kmeans_averaging,
     angle_grid_search,
     n_images_in_parallel,
 ):
@@ -366,8 +407,65 @@ def online_hartigan_step(
             )
         )
 
-        new_assignment = jnp.argmin(hartigan_scores)
+        # jax.debug.print(
+        #     "Hartigan scores for image {i}: {scores}", i=i, scores=hartigan_scores
+        # )
+
+        # jax.debug.print("Cluster sizes: {sizes}", sizes=carry.class_sizes)
+        new_assignment = jnp.nanargmin(hartigan_scores)
         old_assignment = carry.assignments[i]
+
+        # assignments = carry.assignments.at[i].set(new_assignment)
+
+        # class_sizes = carry.class_sizes.at[old_assignment].add(-1)
+        # class_sizes = class_sizes.at[new_assignment].add(1)
+
+        # lhs_centroids = carry.lhs_centroids.copy()
+
+        # lhs_centroids = lhs_centroids.at[old_assignment].set(
+        #     _remove_point_from_lhs_center(
+        #         lhs_centroids[old_assignment],
+        #         images[i],
+        #         carry.angles[i, old_assignment],
+        #         coordinate_grid,
+        #     )
+        # )
+        # lhs_centroids = lhs_centroids.at[new_assignment].set(
+        #     _add_point_to_lhs_center(
+        #         lhs_centroids[new_assignment],
+        #         images[i],
+        #         carry.angles[i, new_assignment],
+        #         coordinate_grid,
+        #     )
+        # )
+
+        # rhs_centroids = carry.rhs_centroids.copy()
+
+        # rhs_centroids = rhs_centroids.at[old_assignment].set(
+        #     _remove_point_from_rhs_center(
+        #         rhs_centroids[old_assignment],
+        #         images[i],
+        #         carry.angles[i, old_assignment],
+        #         coordinate_grid,
+        #     )
+        # )
+        # rhs_centroids = rhs_centroids.at[new_assignment].set(
+        #     _add_point_to_rhs_center(
+        #         rhs_centroids[new_assignment],
+        #         images[i],
+        #         carry.angles[i, new_assignment],
+        #         coordinate_grid,
+        #     )
+        # )
+
+        # carry = _OnlineHartiganCarry(
+        #     lhs_centroids=lhs_centroids,
+        #     rhs_centroids=rhs_centroids,
+        #     angles=carry.angles,
+        #     assignments=assignments,
+        #     old_assignments=carry.old_assignments,
+        #     class_sizes=class_sizes,
+        # )
 
         pred = jnp.not_equal(old_assignment, new_assignment)
 
@@ -383,11 +481,30 @@ def online_hartigan_step(
                 images,
                 angle_grid_search,
                 mask_operator,
+                kmeans_averaging,
                 n_images_in_parallel,
             ),
             lambda x: x,
             operand=carry,
         )
+
+        # lhs_centroids_alt, rhs_centroids_alt = kmeans_averaging(
+        #     images,
+        #     carry.angles,
+        #     carry.assignments,
+        #     n_images_in_parallel=n_images_in_parallel,
+        # )
+
+        # jax.debug.print(
+        #     "Diff in lhs centroids for image {i}: {diff}",
+        #     i=i,
+        #     diff=jnp.linalg.norm(carry.lhs_centroids - lhs_centroids_alt),
+        # )
+        # jax.debug.print(
+        #     "Diff in rhs centroids for image {i}: {diff}",
+        #     i=i,
+        #     diff=jnp.linalg.norm(carry.rhs_centroids - rhs_centroids_alt),
+        # )
         return carry
 
     old_assignments = carry.assignments.copy()
@@ -402,7 +519,6 @@ def online_hartigan_step(
 
 def run_mra_hartigan_kmeans(
     images: Float[Array, "n_images y_dim x_dim"],
-    angles: Float[Array, "n_images n_centroids"],
     initial_centroids: Float[Array, "n_centroids y_dim x_dim"],
     lloyd_assigner: LloydClusterAssigner,
     kmeans_averaging: OnlineHartiganAveraging,
@@ -414,6 +530,31 @@ def run_mra_hartigan_kmeans(
 ) -> tuple[Float[Array, "n_centroids y_dim x_dim"], Int[Array, " n_images"], int]:
     centroids = initial_centroids.copy()
     # centroids = kmeans_averaging.mask_operator(centroids)
+
+    angles = filter_bmap(
+        lambda x: search_for_best_angle(x, initial_centroids, angle_grid_search),
+        xs=images,
+        batch_size=n_images_in_parallel,
+    )
+
+    assignments = lloyd_assigner(
+        images,
+        angles,
+        centroids,
+        n_images_in_parallel=n_images_in_parallel,
+    )
+    lhs_centroids, rhs_centroids = kmeans_averaging(
+        images,
+        angles,
+        assignments,
+        n_images_in_parallel=n_images_in_parallel,
+    )
+    centroids = mask_operator(_safe_divide(rhs_centroids, lhs_centroids))
+    angles = filter_bmap(
+        lambda x: search_for_best_angle(x, centroids, angle_grid_search),
+        xs=images,
+        batch_size=n_images_in_parallel,
+    )
 
     assignments = lloyd_assigner(
         images,
@@ -456,6 +597,7 @@ def run_mra_hartigan_kmeans(
             images,
             kmeans_averaging.coordinate_grid,
             mask_operator,
+            kmeans_averaging,
             angle_grid_search,
             n_images_in_parallel,
         )

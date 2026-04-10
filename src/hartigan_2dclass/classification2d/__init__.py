@@ -6,7 +6,10 @@ from ._assignments import (
 from ._centroids import CryoEMDataAveraging as CryoEMDataAveraging
 from ._grid_search import AngleGridSearch as AngleGridSearch
 from ._mask import MaskOperator as MaskOperator
-from ._rotation_op import RotateFFT as RotateFFT
+from ._rotation_op import (
+    RotateFFT as RotateFFT,
+    RotateRFFT as RotateRFFT,
+)
 from .classifcation import (
     Abstract2DClassification as Abstract2DClassification,
     Hartigan2DClassification as Hartigan2DClassification,

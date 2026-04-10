@@ -1,3 +1,4 @@
+import cryojax.ndimage as cxim
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -131,17 +132,18 @@ def _loss_fn(
     rotation_op = Rotate(angle, coordinate_grid, image2.dtype, order=0)
     image2_rot = mask_operator(rotation_op.mv(image2))
     image1_masked = mask_operator(image1)
-    # image1_rot = mask_operator.apply_to_real_image(cxim.ifftn(image1_rot_fft).real)
-    # image2 = mask_operator.apply_to_real_image(cxim.ifftn(image2).real)
+    # num = jnp.abs(jnp.sum(image1_masked * image2_rot))
+    # denom = jnp.linalg.norm(image1_masked) * jnp.linalg.norm(image2_rot)
 
-    # crosscorr = image1_rot_fft * jnp.conj(image2)
-    # num = jnp.abs((cxim.ifftn(crosscorr))).max()
-    # denom = jnp.sqrt(
-    #     jnp.sum(jnp.abs(image1_rot_fft) ** 2) * jnp.sum(jnp.abs(image2) ** 2)
-    # )
+    image1_fft = cxim.fftn(image1_masked)
+    image2_rot_fft = cxim.fftn(image2_rot)
+
+    crosscorr = image1_fft * jnp.conj(image2_rot_fft)
+    num = jnp.abs((cxim.ifftn(crosscorr))).max()
+    denom = jnp.sqrt(
+        jnp.sum(jnp.abs(image1_fft) ** 2) * jnp.sum(jnp.abs(image2_rot_fft) ** 2)
+    )
 
     # return num / denom
 
-    num = jnp.abs(jnp.sum(image1_masked * image2_rot))
-    denom = jnp.linalg.norm(image1_masked) * jnp.linalg.norm(image2_rot)
     return num / denom

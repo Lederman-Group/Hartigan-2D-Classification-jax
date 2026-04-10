@@ -6,7 +6,9 @@ import lineax as lx
 
 # from cryojax.experimental import make_linear_operator
 from cryojax.jax_util import FloatLike, make_linear_operator, NDArrayLike
-from cryojax.ndimage import map_coordinates
+from jax.scipy.ndimage import map_coordinates as jax_map_coordinates
+
+# from cryojax.ndimage import map_coordinates
 from jaxtyping import Array, Complex, Float
 
 
@@ -41,7 +43,7 @@ class RotateFFT(eqx.Module, strict=True):
         dtype,
         *,
         pixel_size: FloatLike = 1.0,
-        order: Literal[0, 1] = 0,
+        order: Literal[0, 1] = 1,
         mode: str = "fill",
         cval: float | complex = 0.0,
     ):
@@ -62,7 +64,7 @@ class RotateFFT(eqx.Module, strict=True):
         assert order in (0, 1), "Only order 0 and 1 are supported."
 
         self.operator, _ = make_linear_operator(
-            fn=lambda x: _rotate_fourier_image(
+            fn=lambda x: _rotate_fft_image(
                 x,
                 rotation_angle=rotation_angle,
                 frequency_grid=jnp.asarray(frequency_grid) * pixel_size,
@@ -99,33 +101,18 @@ class RotateFFT(eqx.Module, strict=True):
         return lx.conj(self.operator.T).mv(image)
 
 
-def _rotate_fourier_image(
-    fourier_image: Complex[Array, "y_dim x_dim"],
+def _rotate_fft_image(
+    fft_image: Complex[Array, "y_dim x_dim"],
     rotation_angle: FloatLike,
     frequency_grid: Float[Array, "y_dim x_dim 2"],
     order: Literal[0, 1] = 1,
     mode: str = "fill",
     cval: float | complex = 0.0,
 ) -> Complex[Array, "y_dim x_dim"]:
-    # angle = jnp.deg2rad(rotation_angle)
-    # c = jnp.cos(angle)
-    # s = jnp.sin(angle)
-    # rotation_matrix = jnp.array([[c, -s], [s, c]])
-
-    # rotated_grid = frequency_grid @ rotation_matrix
-    # N = rotated_grid.shape[1]
-    # logical_frequency_coordinates = rotated_grid * N
-    # k_y, k_x = jnp.transpose(logical_frequency_coordinates, axes=[2, 0, 1])
-
-    # rotated_image = map_coordinates(
-    #     fourier_image, (k_x, k_y), order=order, mode=mode, cval=cval
-    # )
-    # return rotated_image
-
     shift_axes = (0, 1)
     # Shift images and grid so that zero is in center
 
-    fourier_image_c = jnp.fft.fftshift(fourier_image, axes=shift_axes)
+    fourier_image_c = jnp.fft.fftshift(fft_image, axes=shift_axes)
     frequency_grid_c = jnp.fft.fftshift(frequency_grid, axes=shift_axes)
     # Rotate the grid
     rotation_matrix = _get_rotation_matrix(rotation_angle, "object")
@@ -133,8 +120,11 @@ def _rotate_fourier_image(
     # Interpolate at new coordinates
     logical_grid = _frequencies_to_indices(rotated_grid, False)
     k_x, k_y = jnp.transpose(logical_grid, axes=[2, 0, 1])
-    rotated_image_c = map_coordinates(
-        fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
+    # rotated_image_c = map_coordinates(
+    #     fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
+    # )
+    rotated_image_c = jax_map_coordinates(
+        fourier_image_c, (k_y, k_x), order=order, mode="wrap"
     )
     # Shift back, ensure that rfft components are real-valued where they
     # should be, and return
