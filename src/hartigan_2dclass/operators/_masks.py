@@ -1,9 +1,9 @@
 import abc
 from typing_extensions import override
 
-import equinox as eqx
 import cryojax.ndimage as cxim
-from jaxtyping import Array, Float, Complex
+import equinox as eqx
+from jaxtyping import Array, Complex, Float
 
 
 class AbstractMask(eqx.Module, strict=True):

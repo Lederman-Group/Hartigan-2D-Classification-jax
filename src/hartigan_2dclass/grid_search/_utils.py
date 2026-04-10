@@ -1,5 +1,5 @@
 import equinox as eqx
-from jaxtyping import Array, Float, Complex
+from jaxtyping import Array, Complex, Float
 
 from ._base_grid_search import AbstractGridSearch
 

@@ -40,9 +40,7 @@ class AbstractHierarchicalAngleSearch(AbstractGridSearch, strict=True):
         losses: Float[Array, " n_angles"],
         curr_ind: Int[Array, " n_angles"],
         curr_res: Int[Array, ""],
-    ) -> tuple[
-        Int[Array, " n_neighs"], Float[Array, " n_neighs"]
-    ]:
+    ) -> tuple[Int[Array, " n_neighs"], Float[Array, " n_neighs"]]:
         raise NotImplementedError
 
     @abc.abstractmethod
@@ -52,6 +50,7 @@ class AbstractHierarchicalAngleSearch(AbstractGridSearch, strict=True):
         ref_image: Float[Array, "y_dim x_dim"] | Complex[Array, "y_dim x_dim"],
     ) -> Float[Array, ""]:
         raise NotImplementedError
+
 
 class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=True):
     base_res: Int[Array, ""]
@@ -63,7 +62,6 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
 
     # class specific variables
     coordinate_grid: Float[Array, " y_dim x_dim 2"]
-
 
     def __init__(
         self,
@@ -111,7 +109,8 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         curr_ind: Int[Array, " n_angles"],
         curr_res: Int[Array, ""],
     ) -> tuple[
-        Int[Array, " n_neighs"], Float[Array, " n_neighs"],
+        Int[Array, " n_neighs"],
+        Float[Array, " n_neighs"],
     ]:
         next_ind, next_angles = _get_best_neighbors(
             losses, curr_ind, n_candidates=self.n_candidates, curr_res=curr_res
@@ -124,7 +123,6 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         target_image: Float[Array, "y_dim x_dim"],
         ref_image: Float[Array, "y_dim x_dim"],
     ) -> Float[Array, ""]:
-
         losses = self.loss_fn(
             self.base_angles,
             target_image,
@@ -156,6 +154,7 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         best_angle = next_angles[losses.argmax()]
         return best_angle
 
+
 class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=True):
     base_res: Int[Array, ""]
     base_angles: Float[Array, " n_base_angles"]
@@ -166,7 +165,6 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
 
     # class specific variables
     frequency_grid: Float[Array, " y_dim x_dim 2"]
-
 
     def __init__(
         self,
@@ -211,7 +209,8 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         curr_ind: Int[Array, " n_angles"],
         curr_res: Int[Array, ""],
     ) -> tuple[
-        Int[Array, " n_neighs"], Float[Array, " n_neighs"],
+        Int[Array, " n_neighs"],
+        Float[Array, " n_neighs"],
     ]:
         next_ind, next_angles = _get_best_neighbors(
             losses, curr_ind, n_candidates=self.n_candidates, curr_res=curr_res
@@ -224,7 +223,6 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         target_image: Complex[Array, "y_dim x_dim"],
         ref_image: Complex[Array, "y_dim x_dim"],
     ) -> Float[Array, ""]:
-
         losses = self.loss_fn(
             self.base_angles,
             target_image,
@@ -255,6 +253,7 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         )
         best_angle = next_angles[losses.argmax()]
         return best_angle
+
 
 #
 #

@@ -67,6 +67,7 @@ class Class2DAveraging(eqx.Module):
 
         return class_avg_lhs, class_avg_rhs
 
+
 @eqx.filter_jit
 @eqx.filter_vmap(in_axes=(None, None, None, 0))
 def _compute_class_avg(adj_images, assignments, adj_ctfs2, cluster_idx):
