@@ -5,20 +5,31 @@ from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Float
 
 from ._jax_util import _compute_adj_mv_batch
-from ._mask import MaskOperator
 
 
 class MRAAveraging(eqx.Module):
-    """Class for computing the centroids of clusters in K-means clustering."""
+    """
+    Class for computing the class averages of classes in Multi-Reference Alignment.
+
+    In practice this class computes the right and left hand sides of the following
+    equation for each cluster:
+
+    $$ \left(\sum_{i} A_i^* A_i\right) \mu = \sum_{i} A_i^* y_i $$
+
+    Where $A_i$ is the linear operator that applies the rotation corresponding to
+    the assigned angle for image $i$, $y_i$ is the experimental image, and $\mu$ is
+    the solution to the equation, i.e., the class average.
+
+    In practice, the operators $A_i^* A_i$ are assumed to be diagonal,
+    so the solution is computed by dividing the right hand side by the left hand side.
+    """
 
     n_clusters: int
     coordinate_grid: Float[Array, "y_dim x_dim 2"]
-    mask_operator: MaskOperator
 
-    def __init__(self, n_clusters: int, coordinate_grid, mask_operator):
+    def __init__(self, n_clusters: int, coordinate_grid: Float[Array, "y_dim x_dim 2"]):
         self.n_clusters = n_clusters
         self.coordinate_grid = coordinate_grid
-        self.mask_operator = mask_operator
 
     def __call__(self, images, angles, assignments, *, n_images_in_parallel=1):
         assigned_angles = angles[jnp.arange(images.shape[0]), assignments]
@@ -40,36 +51,36 @@ class MRAAveraging(eqx.Module):
         )
 
         # print("averaging")
-        centroids, accum_denom_weights = filter_bmap(
-            lambda x: _compute_centroid(adj_images, assignments, denom_weights, x),
+        class_avg_lhs, class_avg_rhs = filter_bmap(
+            lambda x: _compute_class_avg(adj_images, assignments, denom_weights, x),
             xs=jnp.arange(self.n_clusters),
             batch_size=1,
         )
 
-        centroids = eqx.filter_vmap(lambda x: self.mask_operator(x))(centroids)
-
-        return centroids, accum_denom_weights
+        return class_avg_lhs, class_avg_rhs
 
 
 @eqx.filter_vmap(in_axes=(None, None, None, 0))
-def _compute_centroid(adj_images, assignments, denom_weights, cluster_idx):
-    def _compute_mean():
+def _compute_class_avg(adj_images, assignments, denom_weights, cluster_idx):
+    def _masked_sum_reduce():
         where_cluster = jnp.where(cluster_mask, True, False)[:, None, None]
-        num = jnp.sum(
-            adj_images,
-            axis=0,
-            where=where_cluster,
-        )
-        den = jnp.sum(
+        _class_avg_lhs = jnp.sum(
             denom_weights,
             axis=0,
             where=where_cluster,
         )
-        return num / (den + 1e-6), den
+        _class_avg_rhs = jnp.sum(
+            adj_images,
+            axis=0,
+            where=where_cluster,
+        )
+        return _class_avg_lhs, _class_avg_rhs
 
     cluster_mask = assignments == cluster_idx
-    return jax.lax.cond(
+
+    class_avg_lhs, class_avg_rhs = jax.lax.cond(
         jnp.isclose(jnp.sum(cluster_mask), 0.0),
         lambda: (jnp.zeros_like(adj_images[0]), jnp.zeros_like(denom_weights[0])),
-        _compute_mean,
+        _masked_sum_reduce,
     )
+    return class_avg_lhs, class_avg_rhs

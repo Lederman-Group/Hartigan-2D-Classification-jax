@@ -1,7 +1,9 @@
 from . import (
     classification2d as classification2d,
+    grid_search as grid_search,
     kmeans as kmeans,
-    multiref_alignment as multiref_alignment,
+    mra as mra,
+    operators as operators,
 )
 from .hartigan_2dclass_version import __version__
 from .kmeans import KMeans as KMeans

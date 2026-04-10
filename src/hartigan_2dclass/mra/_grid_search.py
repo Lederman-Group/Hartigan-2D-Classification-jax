@@ -8,6 +8,7 @@ from ._mask import MaskOperator
 from ._rotation_op import Rotate
 
 
+
 class AngleGridSearch(eqx.Module):
     base_res: Int[Array, ""]
     base_angles: Float[Array, " n_base_angles"]
