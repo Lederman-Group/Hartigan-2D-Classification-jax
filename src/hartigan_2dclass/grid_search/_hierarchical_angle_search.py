@@ -21,6 +21,7 @@ from ._base_grid_search import AbstractGridSearch
 class AbstractHierarchicalAngleSearch(AbstractGridSearch, strict=True):
     base_res: eqx.AbstractVar[Int[Array, ""]]
     base_angles: eqx.AbstractVar[Float[Array, " n_base_angles"]]
+    base_indices = eqx.AbstractVar[Int[Array, " n_base_angles"]]
     n_candidates: eqx.AbstractVar[int]
     n_rounds: eqx.AbstractVar[int]
     mask_operator: eqx.AbstractVar[AbstractMask]
@@ -55,6 +56,7 @@ class AbstractHierarchicalAngleSearch(AbstractGridSearch, strict=True):
 class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=True):
     base_res: Int[Array, ""]
     base_angles: Float[Array, " n_base_angles"]
+    base_indices: Int[Array, " n_base_angles"]
     n_candidates: int
     n_rounds: int
     coordinate_grid: Float[Array, " y_dim x_dim 2"]
@@ -91,13 +93,13 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         x_ref_rot = self.mask_operator(rotation_op.mv(x_ref))
         x_target_masked = self.mask_operator(x_target)
 
-        x_target_fft = cxim.rfftn(x_target_masked)
-        x_ref_fft = cxim.rfftn(x_ref_rot)
+        x_target_fft = cxim.fftn(x_target_masked)
+        x_ref_fft = cxim.fftn(x_ref_rot)
 
         crosscorr = x_target_fft * jnp.conj(x_ref_fft)
-        num = jnp.abs((cxim.irfftn(crosscorr))).max()
+        num = jnp.abs((cxim.ifftn(crosscorr))).max()
         denom = jnp.sqrt(
-            jnp.sum(jnp.abs(x_target_masked) ** 2) * jnp.sum(jnp.abs(x_ref_rot) ** 2)
+            jnp.sum(jnp.abs(x_target_fft) ** 2) * jnp.sum(jnp.abs(x_ref_fft) ** 2)
         )
 
         return num / denom
@@ -123,7 +125,9 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         target_image: Float[Array, "y_dim x_dim"],
         ref_image: Float[Array, "y_dim x_dim"],
     ) -> Float[Array, ""]:
-        losses = self.loss_fn(
+
+        loss_fn = eqx.filter_vmap(self.loss_fn, in_axes=(0, None, None))
+        losses = loss_fn(
             self.base_angles,
             target_image,
             ref_image,
@@ -137,7 +141,7 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         )
         curr_res = self.base_res + 1
         for i in range(self.n_rounds):
-            losses = self.loss_fn(
+            losses = loss_fn(
                 next_angles,
                 target_image,
                 ref_image,
@@ -146,7 +150,7 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
             next_ind, next_angles = self.step(losses, next_ind, curr_res)
             curr_res += 1
 
-        losses = self.loss_fn(
+        losses = loss_fn(
             next_angles,
             target_image,
             ref_image,
@@ -158,6 +162,7 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
 class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=True):
     base_res: Int[Array, ""]
     base_angles: Float[Array, " n_base_angles"]
+    base_indices: Int[Array, " n_base_angles"]
     n_candidates: int
     n_rounds: int
     coordinate_grid: Float[Array, " y_dim x_dim 2"]
@@ -223,7 +228,8 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         target_image: Complex[Array, "y_dim x_dim"],
         ref_image: Complex[Array, "y_dim x_dim"],
     ) -> Float[Array, ""]:
-        losses = self.loss_fn(
+        loss_fn = eqx.filter_vmap(self.loss_fn, in_axes=(0, None, None))
+        losses = loss_fn(
             self.base_angles,
             target_image,
             ref_image,
@@ -237,7 +243,7 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         )
         curr_res = self.base_res + 1
         for i in range(self.n_rounds):
-            losses = self.loss_fn(
+            losses = loss_fn(
                 next_angles,
                 target_image,
                 ref_image,

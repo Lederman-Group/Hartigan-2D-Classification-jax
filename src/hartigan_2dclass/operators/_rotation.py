@@ -40,7 +40,7 @@ class Rotate(AbstractRotate, strict=True):
         dtype,
         *,
         pixel_size: FloatLike = 1.0,
-        order: Literal[0, 1] = 0,
+        order: Literal[0, 1] = 1,
         mode: Literal["constant", "nearest", "mirror", "wrap", "reflect"] = "constant",
         cval: float | complex = 0.0,
     ):

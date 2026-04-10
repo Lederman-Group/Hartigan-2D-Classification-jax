@@ -2,7 +2,7 @@
 import equinox as eqx
 from cryojax.jax_util import filter_bmap
 
-from ._rotation_op import Rotate
+from hartigan_2dclass.operators import Rotate
 
 
 def _compute_mv(angle, vector, frequency_grid):

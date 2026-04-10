@@ -4,16 +4,18 @@ import jax.random as jr
 from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Float, PRNGKeyArray
 
+
+from hartigan_2dclass.grid_search import RealSpaceHierarchicalAngleSearch, vmaped_angle_search
+from hartigan_2dclass.operators import Rotate
 from ._averaging import MRAAveraging
-from ._grid_search import AngleGridSearch, search_for_best_angle
 from ._jax_util import _compute_mv
-from ._rotation_op import Rotate
+
 
 
 def rotation_aware_distance(
     image: Float[Array, "y_dim x_dim"],
     centroid: Float[Array, "y_dim x_dim"],
-    angle_grid_search: AngleGridSearch,
+    angle_grid_search: RealSpaceHierarchicalAngleSearch,
 ) -> Float[Array, ""]:
     """
     Compute the minimum distance between an image and a centroid
@@ -29,7 +31,7 @@ def kmeans_plusplus_init(
     images: Float[Array, "n_images y_dim x_dim"],
     k: int,
     key: PRNGKeyArray,
-    angle_grid_search: AngleGridSearch,
+    angle_grid_search: RealSpaceHierarchicalAngleSearch,
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
     *,
     n_images_in_parallel: int = 1,
@@ -41,7 +43,7 @@ def kmeans_plusplus_init(
         images:            Array of shape (n, ...) containing n images.
         k:                 Number of clusters / centroids to initialize.
         key:               JAX random key.
-        angle_grid_search: AngleGridSearch instance used to find the best
+        angle_grid_search: RealSpaceHierarchicalAngleSearch instance used to find the best
                            in-plane rotation between two images.
 
     Returns:
@@ -75,7 +77,7 @@ def kmeans_plusplus_init(
     for _ in range(1, k):
         current_centroids = centroids  # list of already-chosen centroids
         angles = filter_bmap(
-            lambda x: search_for_best_angle(
+            lambda x: vmaped_angle_search(
                 x, jnp.stack(current_centroids), angle_grid_search
             ),
             xs=images,

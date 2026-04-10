@@ -1,5 +1,5 @@
 from . import (
-    classification2d as classification2d,
+    # classification2d as classification2d,
     grid_search as grid_search,
     kmeans as kmeans,
     mra as mra,
