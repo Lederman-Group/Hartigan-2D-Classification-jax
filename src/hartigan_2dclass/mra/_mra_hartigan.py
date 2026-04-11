@@ -151,14 +151,14 @@ class HartiganMRA(AbstractMRA):
             n_images_in_parallel=n_images_in_parallel,
         )
 
-        centers, assignments = _compute_final_classes(
-            images,
-            centers,
-            lloyd_assigner,
-            kmeans_averaging,
-            angle_grid_search=self.angle_grid_search,
-            n_images_in_parallel=n_images_in_parallel,
-        )
+        # centers, assignments = _compute_final_classes(
+        #     images,
+        #     centers,
+        #     lloyd_assigner,
+        #     kmeans_averaging,
+        #     angle_grid_search=self.angle_grid_search,
+        #     n_images_in_parallel=n_images_in_parallel,
+        # )
 
         return centers, assignments, n_iters
 
@@ -220,7 +220,7 @@ def _compute_hartigan_score(
 ):
     return jax.lax.cond(
         jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
-        lambda _: -1.0,
+        lambda _: -jnp.inf,
         lambda _: _compute_hartigan_score_single(
             image,
             angle,

@@ -177,7 +177,7 @@ def _rotate_real_image(
     image: Float[Array, "y_dim x_dim"],
     rotation_angle: FloatLike,
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
-    order: Literal[0, 1] = 0,
+    order: Literal[0, 1] = 1,
     mode: Literal["constant", "nearest", "mirror", "wrap", "reflect"] = "constant",
     cval: float | complex = 0.0,
 ) -> Float[Array, "y_dim x_dim"]:
@@ -197,7 +197,7 @@ def _rotate_fft_image(
     fft_image: Complex[Array, "y_dim x_dim"],
     rotation_angle: FloatLike,
     frequency_grid: Float[Array, "y_dim x_dim 2"],
-    order: Literal[0, 1] = 0,
+    order: Literal[0, 1] = 1,
     mode: Literal["constant", "nearest", "mirror", "wrap", "reflect"] = "constant",
     cval: float | complex = 0.0,
 ) -> Complex[Array, "y_dim x_dim"]:

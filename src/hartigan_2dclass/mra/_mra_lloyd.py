@@ -123,13 +123,13 @@ class LloydMRA(AbstractMRA):
         else:
             raise ValueError(f"Invalid init_method: {init_method}")
 
-        # angles = filter_bmap(
-        #     lambda x: vmaped_angle_search(x, initial_class_avgs, self.angle_grid_search),
-        #     xs=images_subset,
-        #     batch_size=n_images_in_parallel,
-        # )
-        n_clusters = initial_class_avgs.shape[0]
-        angles = jnp.zeros((images_subset.shape[0], n_clusters))
+        angles = filter_bmap(
+            lambda x: vmaped_angle_search(x, initial_class_avgs, self.angle_grid_search),
+            xs=images_subset,
+            batch_size=n_images_in_parallel,
+        )
+        # n_clusters = initial_class_avgs.shape[0]
+        # angles = jnp.zeros((images_subset.shape[0], n_clusters))
 
         centers, _, n_iters = _run_mra_lloyd_kmeans(
             images_subset,
@@ -185,12 +185,11 @@ def _run_mra_lloyd_kmeans(
             n_images_in_parallel=n_images_in_parallel,
         ).get(lloyd_assigner.mask_operator)
 
-        # if angle_grid_search is not None:
-        # angles = filter_bmap(
-        #     lambda x: vmaped_angle_search(x, class_avgs_as_array, angle_grid_search),
-        #     xs=images,
-        #     batch_size=n_images_in_parallel,
-        # )
+        angles = filter_bmap(
+            lambda x: vmaped_angle_search(x, class_avgs_as_array, angle_grid_search),
+            xs=images,
+            batch_size=n_images_in_parallel,
+        )
 
         assignments = lloyd_assigner(
             images,
@@ -219,6 +218,8 @@ def _compute_lloyd_assignments(
     @eqx.filter_vmap(in_axes=(None, 0, 0))
     def _compute_distance(image, angle, centroid):
         rotated_centroid = mask_operator(_compute_mv(angle, centroid, coordinate_grid))
+        #return jnp.sum((image - rotated_centroid) ** 2)
+        
         num = jnp.abs(jnp.sum(image * rotated_centroid))
         denom = jnp.linalg.norm(image) * jnp.linalg.norm(rotated_centroid)
         return 1 - num / denom
@@ -240,13 +241,13 @@ def _compute_final_classes(
     angle_grid_search: RealSpaceHierarchicalAngleSearch,
     n_images_in_parallel: int,
 ):
-    # angles = filter_bmap(
-    #     lambda x: vmaped_angle_search(x, class_averages_as_array, angle_grid_search),
-    #     xs=images,
-    #     batch_size=n_images_in_parallel,
-    # )
-    n_clusters = class_averages_as_array.shape[0]
-    angles = jnp.zeros((images.shape[0], n_clusters))
+    angles = filter_bmap(
+        lambda x: vmaped_angle_search(x, class_averages_as_array, angle_grid_search),
+        xs=images,
+        batch_size=n_images_in_parallel,
+    )
+    # n_clusters = class_averages_as_array.shape[0]
+    # angles = jnp.zeros((images.shape[0], n_clusters))
 
     assignments = lloyd_assigner(
         images,

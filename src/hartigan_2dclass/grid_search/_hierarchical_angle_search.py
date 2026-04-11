@@ -93,14 +93,17 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         x_ref_rot = self.mask_operator(rotation_op.mv(x_ref))
         x_target_masked = self.mask_operator(x_target)
 
-        x_target_fft = cxim.fftn(x_target_masked)
-        x_ref_fft = cxim.fftn(x_ref_rot)
+        num = jnp.abs(jnp.sum(x_target_masked * x_ref_rot))
+        denom = jnp.linalg.norm(x_target_masked) * jnp.linalg.norm(x_ref_rot)
 
-        crosscorr = x_target_fft * jnp.conj(x_ref_fft)
-        num = jnp.abs((cxim.ifftn(crosscorr))).max()
-        denom = jnp.sqrt(
-            jnp.sum(jnp.abs(x_target_fft) ** 2) * jnp.sum(jnp.abs(x_ref_fft) ** 2)
-        )
+        # x_target_fft = cxim.fftn(x_target_masked)
+        # x_ref_fft = cxim.fftn(x_ref_rot)
+
+        # crosscorr = x_target_fft * jnp.conj(x_ref_fft)
+        # num = jnp.abs((cxim.ifftn(crosscorr))).max()
+        # denom = jnp.sqrt(
+        #     jnp.sum(jnp.abs(x_target_fft) ** 2) * jnp.sum(jnp.abs(x_ref_fft) ** 2)
+        # )
 
         return num / denom
 
