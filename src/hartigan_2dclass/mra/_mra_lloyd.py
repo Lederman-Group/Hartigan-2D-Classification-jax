@@ -1,10 +1,11 @@
 from typing import Literal
 
+import cryojax.ndimage as cxim
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-from cryojax.coordinates import make_coordinate_grid
 from cryojax.jax_util import filter_bmap
+from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 from tqdm import tqdm
 
@@ -12,11 +13,11 @@ from hartigan_2dclass.grid_search import (
     RealSpaceHierarchicalAngleSearch,
     vmaped_angle_search,
 )
-from hartigan_2dclass.operators import RealMask
+from hartigan_2dclass.operators import LowpassFilter, RealMask
 
 from ._averaging import MRAAveraging
 from ._base_classes import AbstractMRA, BaseClusterAssigner
-from ._init_strategies import kmeans_plusplus_init
+from ._init_strategies import kmeans_plusplus_init, random_partition_init
 from ._jax_util import (
     _compute_mv,
 )
@@ -69,12 +70,13 @@ class LloydMRA(AbstractMRA):
         key: PRNGKeyArray,
         images: Float[Array, "n_images y_dim x_dim"],
         mask_operator: RealMask,
+        image_config: BasicImageConfig,
         init_method: Literal["kmeans++", "random", "random partition"],
         *,
         n_images_in_parallel: int = 1,
     ):
         key_data, key_init = jr.split(key)
-        coordinate_grid = make_coordinate_grid(images.shape[-2:], grid_spacing=1.0)
+        coordinate_grid = image_config.get_coordinate_grid(physical=False)
 
         subset_size = self.n_clusters * self.batch_size_per_class
         if subset_size < images.shape[0]:
@@ -110,15 +112,22 @@ class LloydMRA(AbstractMRA):
                 key_init, images_subset, (self.n_clusters,), replace=False
             )
         elif init_method == "random partition":
-            random_assignments = jr.randint(
-                key_init, (images_subset.shape[0],), 0, self.n_clusters
-            )
-            initial_class_avgs = kmeans_averaging(
+            initial_class_avgs = random_partition_init(
+                key_init,
                 images_subset,
-                jnp.zeros((images_subset.shape[0], self.n_clusters)),
-                random_assignments,
+                self.n_clusters,
+                kmeans_averager=kmeans_averaging,
                 n_images_in_parallel=n_images_in_parallel,
             ).get(mask_operator)
+            lp_filter = LowpassFilter(
+                image_config.get_frequency_grid(physical=True),
+                frequency_cutoff=1 / 60,  # 60A resolution cutoff
+                grid_spacing=image_config.pixel_size,
+            )
+            filter_fn = eqx.filter_vmap(
+                lambda x: cxim.irfftn(lp_filter(cxim.rfftn(x))), in_axes=0
+            )
+            initial_class_avgs = filter_fn(initial_class_avgs)
 
         else:
             raise ValueError(f"Invalid init_method: {init_method}")
@@ -218,11 +227,11 @@ def _compute_lloyd_assignments(
     @eqx.filter_vmap(in_axes=(None, 0, 0))
     def _compute_distance(image, angle, centroid):
         rotated_centroid = mask_operator(_compute_mv(angle, centroid, coordinate_grid))
-        #return jnp.sum((image - rotated_centroid) ** 2)
-        
-        num = jnp.abs(jnp.sum(image * rotated_centroid))
-        denom = jnp.linalg.norm(image) * jnp.linalg.norm(rotated_centroid)
-        return 1 - num / denom
+        return jnp.sum((image - rotated_centroid) ** 2)
+
+        # num = jnp.abs(jnp.sum(image * rotated_centroid))
+        # denom = jnp.linalg.norm(image) * jnp.linalg.norm(rotated_centroid)
+        # return 1 - num / denom
 
     distances = filter_bmap(
         lambda x: _compute_distance(x[0], x[1], class_avgs),

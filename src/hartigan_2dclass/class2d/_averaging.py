@@ -4,7 +4,21 @@ import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Complex, Float, Int
 
+from hartigan_2dclass.operators import FourierMask
 from ._jax_util import _compute_adj_mv_batch
+
+
+class Class2DAverage(eqx.Module):
+    lhs: Complex[Array, "y_dim x_dim"]
+    rhs: Complex[Array, "y_dim x_dim"]
+
+    def get(self, mask_operator: FourierMask) -> Complex[Array, "y_dim x_dim"]:
+        class_average = jax.lax.cond(
+            jnp.isclose(self.lhs, 0.0).all(),
+            lambda: jnp.zeros_like(self.rhs),
+            lambda: self.rhs / (self.lhs + 1e-6),
+        )
+        return mask_operator(class_average)
 
 
 class Class2DAveraging(eqx.Module):
@@ -24,22 +38,22 @@ class Class2DAveraging(eqx.Module):
     so the solution is computed by dividing the right hand side by the left hand side.
     """
 
-    n_clusters: int
+    n_classes: int
     frequency_grid: Float[Array, "y_dim x_dim 2"]
 
-    def __init__(self, n_clusters: int, frequency_grid: Float[Array, "y_dim x_dim 2"]):
-        self.n_clusters = n_clusters
+    def __init__(self, n_classes: int, frequency_grid: Float[Array, "y_dim x_dim 2"]):
+        self.n_classes = n_classes
         self.frequency_grid = frequency_grid
 
     def __call__(
         self,
         images_fft: Complex[Array, "y_dim x_dim"],
-        angles: Float[Array, "n_images n_classes"],
         ctfs: Float[Array, "n_images y_dim x_dim"],
+        angles: Float[Array, "n_images n_classes"],
         assignments: Int[Array, " n_images"],
         *,
         n_images_in_parallel: int = 1,
-    ):
+    ) -> Class2DAverage:
         assigned_angles = angles[jnp.arange(images_fft.shape[0]), assignments]
 
         # print("Adjoint images")
@@ -59,13 +73,13 @@ class Class2DAveraging(eqx.Module):
         )
 
         # print("averaging")
-        class_avg_lhs, class_avg_rhs = filter_bmap(
+        class_averages = filter_bmap(
             lambda x: _compute_class_avg(adj_images, assignments, adj_ctfs2, x),
-            xs=jnp.arange(self.n_clusters),
+            xs=jnp.arange(self.n_classes),
             batch_size=1,
         )
 
-        return class_avg_lhs, class_avg_rhs
+        return class_averages
 
 
 @eqx.filter_jit
@@ -84,12 +98,14 @@ def _compute_class_avg(adj_images, assignments, adj_ctfs2, cluster_idx):
             where=where_cluster,
         )
         return _class_avg_lhs, _class_avg_rhs
+    def _dummy_reduce():
+        return jnp.zeros_like(adj_ctfs2[0]), jnp.zeros_like(adj_images[0])
 
     cluster_mask = assignments == cluster_idx
 
     class_avg_lhs, class_avg_rhs = jax.lax.cond(
         jnp.isclose(jnp.sum(cluster_mask), 0.0),
-        lambda: (jnp.zeros_like(adj_images[0]), jnp.zeros_like(adj_ctfs2[0])),
+        _dummy_reduce,
         _masked_sum_reduce,
     )
-    return class_avg_lhs, class_avg_rhs
+    return Class2DAverage(lhs=class_avg_lhs, rhs=class_avg_rhs)

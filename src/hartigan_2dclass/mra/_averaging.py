@@ -10,14 +10,14 @@ from ._jax_util import _compute_adj_mv_batch
 
 
 class MRAClassAverage(eqx.Module):
-    class_average_lhs: Float[Array, "n_clusters y_dim x_dim"]
-    class_average_rhs: Float[Array, "n_clusters y_dim x_dim"]
+    lhs: Float[Array, "n_clusters y_dim x_dim"]
+    rhs: Float[Array, "n_clusters y_dim x_dim"]
 
     def get(self, mask_operator: RealMask) -> Float[Array, "n_clusters y_dim x_dim"]:
         class_average = jax.lax.cond(
-            jnp.isclose(self.class_average_lhs, 0.0).all(),
-            lambda: jnp.zeros_like(self.class_average_rhs),
-            lambda: self.class_average_rhs / (self.class_average_lhs + 1e-6),
+            jnp.isclose(self.lhs, 0.0).all(),
+            lambda: jnp.zeros_like(self.rhs),
+            lambda: self.rhs / (self.lhs + 1e-6),
         )
         return mask_operator(class_average)
 
@@ -115,6 +115,6 @@ def _compute_class_avg(
         _masked_sum_reduce,
     )
     return MRAClassAverage(
-        class_average_lhs=class_avg_lhs,
-        class_average_rhs=class_avg_rhs,
+        lhs=class_avg_lhs,
+        rhs=class_avg_rhs,
     )

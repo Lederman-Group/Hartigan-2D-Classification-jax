@@ -1,6 +1,7 @@
 from typing import Literal
 
 import equinox as eqx
+from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from hartigan_2dclass.grid_search import RealSpaceHierarchicalAngleSearch
@@ -25,6 +26,7 @@ class AbstractMRA(eqx.Module):
         key: PRNGKeyArray,
         images: Float[Array, "n_images y_dim x_dim"],
         mask_operator: RealMask,
+        image_config: BasicImageConfig,
         init_method: Literal["kmeans++", "random", "random partition"],
         *,
         n_images_in_parallel: int = 1,

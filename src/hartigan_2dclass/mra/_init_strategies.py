@@ -4,12 +4,14 @@ import jax.random as jr
 from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Float, PRNGKeyArray
 
-
-from hartigan_2dclass.grid_search import RealSpaceHierarchicalAngleSearch, vmaped_angle_search
+from hartigan_2dclass.grid_search import (
+    RealSpaceHierarchicalAngleSearch,
+    vmaped_angle_search,
+)
 from hartigan_2dclass.operators import Rotate
+
 from ._averaging import MRAAveraging
 from ._jax_util import _compute_mv
-
 
 
 def rotation_aware_distance(
@@ -108,7 +110,7 @@ def kmeans_plusplus_init(
     return jnp.stack(centroids, axis=0)
 
 
-def compute_random_initial_classes(
+def random_partition_init(
     key: PRNGKeyArray,
     images: Float[Array, "n_images y_dim x_dim"],
     n_clusters: int,
@@ -117,15 +119,21 @@ def compute_random_initial_classes(
     n_images_in_parallel: int = 1,
 ):
     key_assign, key_angles = jr.split(key)
-    random_assignments = jr.randint(
-        key_assign, shape=(images.shape[0],), minval=0, maxval=n_clusters
+
+    # randomly permute np.arange(n_images)
+    rand_indices = jr.permutation(key_assign, images.shape[0])
+    # random assignments should be round-robin style, so
+    random_assignments = jnp.arange(images.shape[0]) % n_clusters
+    random_assignments = random_assignments[rand_indices]
+
+    random_angles = jr.uniform(
+        key_angles, shape=(images.shape[0], n_clusters), minval=0, maxval=360
     )
-    random_angles = jr.uniform(key_angles, shape=(images.shape[0],), minval=0, maxval=360)
-    random_angles = jnp.repeat(random_angles[:, None], n_clusters, axis=1)
-    centroids, _ = kmeans_averager(
+
+    class_averages = kmeans_averager(
         images,
         random_angles,
         random_assignments,
         n_images_in_parallel=n_images_in_parallel,
     )
-    return centroids
+    return class_averages

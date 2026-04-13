@@ -128,7 +128,6 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         target_image: Float[Array, "y_dim x_dim"],
         ref_image: Float[Array, "y_dim x_dim"],
     ) -> Float[Array, ""]:
-
         loss_fn = eqx.filter_vmap(self.loss_fn, in_axes=(0, None, None))
         losses = loss_fn(
             self.base_angles,
@@ -168,7 +167,7 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
     base_indices: Int[Array, " n_base_angles"]
     n_candidates: int
     n_rounds: int
-    coordinate_grid: Float[Array, " y_dim x_dim 2"]
+    frequency_grid: Float[Array, " y_dim x_dim 2"]
     mask_operator: FourierMask
 
     # class specific variables
@@ -197,18 +196,23 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         x_target: Complex[Array, " y_dim x_dim"],
         x_ref: Complex[Array, " y_dim x_dim"],
     ) -> Float[Array, ""]:
+        """
+        Compute the loss for a given rotation angle by rotating the reference image.
+
+        **Arguments:**
+        - `angle`:
+            The rotation angle in degrees.
+        - `x_target`:
+            The target image in Fourier space.
+        - `x_ref`:
+            The reference image in Fourier space.
+        """
         rotation_op = RotateFFT(angle, self.frequency_grid, x_ref.dtype)
 
         x_ref_rot = self.mask_operator(rotation_op.mv(x_ref))
         x_target_masked = self.mask_operator(x_target)
 
-        crosscorr = x_target_masked * jnp.conj(x_ref_rot)
-        num = jnp.abs((cxim.irfftn(crosscorr))).max()
-        denom = jnp.sqrt(
-            jnp.sum(jnp.abs(x_target_masked) ** 2) * jnp.sum(jnp.abs(x_ref_rot) ** 2)
-        )
-
-        return num / denom
+        return _max_cross_correlation_loss(x_target_masked, x_ref_rot)
 
     @override
     def step(
@@ -255,7 +259,7 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
             next_ind, next_angles = self.step(losses, next_ind, curr_res)
             curr_res += 1
 
-        losses = self.loss_fn(
+        losses = loss_fn(
             next_angles,
             target_image,
             ref_image,
@@ -264,8 +268,26 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         return best_angle
 
 
-#
-#
+def _correlation_loss(
+    image1: Float[Array, " y_dim x_dim"] | Complex[Array, " y_dim x_dim"],
+    image2: Float[Array, " y_dim x_dim"] | Complex[Array, " y_dim x_dim"],
+) -> Float[Array, ""]:
+    num = jnp.abs(jnp.sum(image1 * image2))
+    denom = jnp.linalg.norm(image1) * jnp.linalg.norm(image2)
+    return num / denom
+
+
+def _max_cross_correlation_loss(
+    image1_fft: Complex[Array, " y_dim x_dim"], image2_fft: Complex[Array, " y_dim x_dim"]
+) -> Float[Array, ""]:
+    crosscorr = image1_fft * jnp.conj(image2_fft)
+    num = jnp.abs((cxim.ifftn(crosscorr))).max()
+    denom = jnp.sqrt(
+        jnp.sum(jnp.abs(image1_fft) ** 2) * jnp.sum(jnp.abs(image2_fft) ** 2)
+    )
+    return num / denom
+
+
 # Angle grid utils
 #
 #

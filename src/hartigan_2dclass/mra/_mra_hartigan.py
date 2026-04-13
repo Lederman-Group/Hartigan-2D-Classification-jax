@@ -1,11 +1,12 @@
 from typing import Literal
 
+import cryojax.ndimage as cxim
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from cryojax.coordinates import make_coordinate_grid
 from cryojax.jax_util import filter_bmap
+from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 from tqdm import tqdm
 
@@ -13,11 +14,11 @@ from hartigan_2dclass.grid_search import (
     RealSpaceHierarchicalAngleSearch,
     vmaped_angle_search,
 )
-from hartigan_2dclass.operators import RealMask, Rotate
+from hartigan_2dclass.operators import LowpassFilter, RealMask, Rotate
 
 from ._averaging import MRAAveraging, MRAClassAverage
 from ._base_classes import AbstractMRA, BaseClusterAssigner
-from ._init_strategies import kmeans_plusplus_init
+from ._init_strategies import kmeans_plusplus_init, random_partition_init
 from ._mra_lloyd import LloydClusterAssigner
 
 
@@ -72,13 +73,14 @@ class HartiganMRA(AbstractMRA):
         key: PRNGKeyArray,
         images: Float[Array, "n_images y_dim x_dim"],
         mask_operator: RealMask,
+        image_config: BasicImageConfig,
         init_method: Literal["kmeans++", "random", "random partition"],
         *,
         n_images_in_parallel: int = 1,
     ):
         # Load
         key_data, key_init = jr.split(key)
-        coordinate_grid = make_coordinate_grid(images.shape[-2:], grid_spacing=1.0)
+        coordinate_grid = image_config.get_coordinate_grid(physical=False)
 
         subset_size = self.n_clusters * self.batch_size_per_class
         if subset_size < images.shape[0]:
@@ -105,7 +107,7 @@ class HartiganMRA(AbstractMRA):
         )
 
         if init_method == "kmeans++":
-            initial_centroids = kmeans_plusplus_init(
+            initial_class_avgs = kmeans_plusplus_init(
                 images_subset,
                 self.n_clusters,
                 key_init,
@@ -114,34 +116,41 @@ class HartiganMRA(AbstractMRA):
                 n_images_in_parallel=n_images_in_parallel,
             )
         elif init_method == "random":
-            initial_centroids = jr.choice(
+            initial_class_avgs = jr.choice(
                 key_init, images_subset, (self.n_clusters,), replace=False
             )
         elif init_method == "random partition":
-            random_assignments = jr.randint(
-                key_init, (images_subset.shape[0],), 0, self.n_clusters
-            )
-            initial_centroids = kmeans_averaging(
+            initial_class_avgs = random_partition_init(
+                key_init,
                 images_subset,
-                jnp.zeros((images_subset.shape[0], self.n_clusters)),
-                random_assignments,
+                self.n_clusters,
+                kmeans_averager=kmeans_averaging,
                 n_images_in_parallel=n_images_in_parallel,
             ).get(mask_operator)
+            lp_filter = LowpassFilter(
+                image_config.get_frequency_grid(physical=True),
+                frequency_cutoff=1 / 60,  # 60A resolution cutoff
+                grid_spacing=image_config.pixel_size,
+            )
+            filter_fn = eqx.filter_vmap(
+                lambda x: cxim.irfftn(lp_filter(cxim.rfftn(x))), in_axes=0
+            )
+            initial_class_avgs = filter_fn(initial_class_avgs)
 
         else:
             raise ValueError(f"Invalid init_method: {init_method}")
 
         angles = filter_bmap(
-            lambda x: vmaped_angle_search(x, initial_centroids, self.angle_grid_search),
+            lambda x: vmaped_angle_search(x, initial_class_avgs, self.angle_grid_search),
             xs=images_subset,
             batch_size=n_images_in_parallel,
         )
-        #angles = jnp.zeros((images.shape[0], self.n_clusters))
+        # angles = jnp.zeros((images.shape[0], self.n_clusters))
 
-        centers, assignments, n_iters = run_mra_hartigan_kmeans(
+        centers, _, n_iters = run_mra_hartigan_kmeans(
             images_subset,
             angles,
-            initial_centroids,
+            initial_class_avgs,
             lloyd_assigner,
             hart_assigner,
             kmeans_averaging,
@@ -151,14 +160,14 @@ class HartiganMRA(AbstractMRA):
             n_images_in_parallel=n_images_in_parallel,
         )
 
-        # centers, assignments = _compute_final_classes(
-        #     images,
-        #     centers,
-        #     lloyd_assigner,
-        #     kmeans_averaging,
-        #     angle_grid_search=self.angle_grid_search,
-        #     n_images_in_parallel=n_images_in_parallel,
-        # )
+        centers, assignments = _compute_final_classes(
+            images,
+            centers,
+            lloyd_assigner,
+            kmeans_averaging,
+            angle_grid_search=self.angle_grid_search,
+            n_images_in_parallel=n_images_in_parallel,
+        )
 
         return centers, assignments, n_iters
 
@@ -185,14 +194,12 @@ def _compute_hartigan_score_single(
     class_avg = mra_class_avg.get(mask_operator)
 
     pert_class_avg = MRAClassAverage(
-        class_average_lhs=mra_class_avg.class_average_lhs + sign * adj_op_eval,
-        class_average_rhs=mra_class_avg.class_average_rhs
-        + sign * rotation_op.adj_mv(image),
+        lhs=mra_class_avg.lhs + sign * adj_op_eval,
+        rhs=mra_class_avg.rhs + sign * rotation_op.adj_mv(image),
     ).get(mask_operator)
 
     perturbation_norm = jnp.sum(
-        jnp.abs(jnp.sqrt(mra_class_avg.class_average_lhs) * (class_avg - pert_class_avg))
-        ** 2,
+        jnp.abs(jnp.sqrt(mra_class_avg.lhs) * (class_avg - pert_class_avg)) ** 2,
         axis=(-2, -1),
     )
 
