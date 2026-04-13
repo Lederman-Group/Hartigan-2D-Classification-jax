@@ -1,18 +1,18 @@
 from typing import Literal
 
+import cryojax.ndimage as cxim
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-from cryojax.simulator import BasicImageConfig
 from cryojax.jax_util import filter_bmap
-from jaxtyping import Array, Float, Int, PRNGKeyArray, Complex
+from cryojax.simulator import BasicImageConfig
+from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 from tqdm import tqdm
-import cryojax.ndimage as cxim
 
 from hartigan_2dclass.grid_search import (
     FourierSpaceHierarchicalAngleSearch,
 )
-from hartigan_2dclass.operators import FourierMask, LowpassFilter
+from hartigan_2dclass.operators import FourierMask
 
 from ._averaging import Class2DAveraging
 from ._base_classes import Abstract2DClass, BaseClassAssignment

@@ -5,6 +5,7 @@ from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Complex, Float, Int
 
 from hartigan_2dclass.operators import FourierMask
+
 from ._jax_util import _compute_adj_mv_batch
 
 
@@ -98,6 +99,7 @@ def _compute_class_avg(adj_images, assignments, adj_ctfs2, cluster_idx):
             where=where_cluster,
         )
         return _class_avg_lhs, _class_avg_rhs
+
     def _dummy_reduce():
         return jnp.zeros_like(adj_ctfs2[0]), jnp.zeros_like(adj_images[0])
 

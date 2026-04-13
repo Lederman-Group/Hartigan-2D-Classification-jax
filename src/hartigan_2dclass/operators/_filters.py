@@ -1,10 +1,10 @@
 from typing_extensions import override
 
-import jax.numpy as jnp
 import jax
-from cryojax.ndimage import AbstractFilter
-from jaxtyping import Array, Complex, Float, Inexact
+import jax.numpy as jnp
 from cryojax.jax_util import FloatLike
+from cryojax.ndimage import AbstractFilter
+from jaxtyping import Array, Float, Inexact
 
 
 class LowpassFilter(AbstractFilter, strict=True):

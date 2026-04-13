@@ -1,8 +1,8 @@
 from typing import Literal
 
 import equinox as eqx
-from jaxtyping import Array, Float, PRNGKeyArray
 from cryojax.simulator import BasicImageConfig
+from jaxtyping import Array, Float, PRNGKeyArray
 
 from hartigan_2dclass.grid_search import FourierSpaceHierarchicalAngleSearch
 from hartigan_2dclass.operators import FourierMask

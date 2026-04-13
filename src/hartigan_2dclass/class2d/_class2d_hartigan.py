@@ -1,29 +1,28 @@
 from typing import Literal
 
+import cryojax.ndimage as cxim
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import jax.random as jr
-from cryojax.simulator import BasicImageConfig
 from cryojax.jax_util import filter_bmap
-from jaxtyping import Array, Float, Int, PRNGKeyArray, Complex
+from cryojax.simulator import BasicImageConfig
+from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 from tqdm import tqdm
-import cryojax.ndimage as cxim
-import jax
 
 from hartigan_2dclass.grid_search import (
     FourierSpaceHierarchicalAngleSearch,
 )
-from hartigan_2dclass.operators import FourierMask, LowpassFilter, RotateFFT
+from hartigan_2dclass.operators import FourierMask, RotateFFT
 
-from ._averaging import Class2DAveraging, Class2DAverage
+from ._averaging import Class2DAverage, Class2DAveraging
 from ._base_classes import Abstract2DClass, BaseClassAssignment
+from ._class2d_lloyd import LloydClusterAssigner, vmaped_angle_search_with_ctf
 
 # from ._init_strategies import kmeans_plusplus_init, random_partition_init
 from ._jax_util import (
     _compute_mv,
 )
-from ._class2d_lloyd import vmaped_angle_search_with_ctf, LloydClusterAssigner
-
 
 
 class HartiganClusterAssigner(BaseClassAssignment):
@@ -212,13 +211,11 @@ def _compute_hartigan_score_single(
 
     pert_class_avg = Class2DAverage(
         lhs=mra_class_avg.lhs + sign * adj_ctf2,
-        rhs=mra_class_avg.rhs
-        + sign * rotation_op.adj_mv(ctf * image),
+        rhs=mra_class_avg.rhs + sign * rotation_op.adj_mv(ctf * image),
     ).get(mask_operator)
 
     perturbation_norm = jnp.sum(
-        jnp.abs(jnp.sqrt(mra_class_avg.lhs) * (class_avg - pert_class_avg))
-        ** 2,
+        jnp.abs(jnp.sqrt(mra_class_avg.lhs) * (class_avg - pert_class_avg)) ** 2,
         axis=(-2, -1),
     )
 
@@ -411,7 +408,6 @@ def _compute_final_classes(
         n_images_in_parallel=n_images_in_parallel,
     )
 
-
     class_averages = class2d_averaging(
         images,
         ctfs,
@@ -419,6 +415,5 @@ def _compute_final_classes(
         assignments,
         n_images_in_parallel=n_images_in_parallel,
     ).get(lloyd_assigner.mask_operator)
-
 
     return class_averages, assignments
