@@ -2,16 +2,16 @@
 import equinox as eqx
 from cryojax.jax_util import filter_bmap
 
-from ._rotation_op import Rotate
+from hartigan_2dclass.operators import RotateFFT
 
 
 def _compute_mv(angle, vector, frequency_grid):
-    rotation_op = Rotate(angle, frequency_grid, dtype=vector.dtype)
+    rotation_op = RotateFFT(angle, frequency_grid, dtype=vector.dtype)
     return rotation_op.mv(vector)
 
 
 def _compute_adj_mv(angle, vector, frequency_grid):
-    rotation_op = Rotate(angle, frequency_grid, dtype=vector.dtype)
+    rotation_op = RotateFFT(angle, frequency_grid, dtype=vector.dtype)
     return rotation_op.adj_mv(vector)
 
 
