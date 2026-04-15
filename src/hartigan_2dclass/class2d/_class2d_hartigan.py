@@ -15,14 +15,44 @@ from hartigan_2dclass.grid_search import (
 )
 from hartigan_2dclass.operators import FourierMask, RotateFFT
 
+from ._assignment import BaseClassAssignment, LloydClusterAssigner
 from ._averaging import Class2DAverage, Class2DAveraging
-from ._base_classes import Abstract2DClass, BaseClassAssignment
-from ._class2d_lloyd import LloydClusterAssigner, vmaped_angle_search_with_ctf
-
-# from ._init_strategies import kmeans_plusplus_init, random_partition_init
+from ._base_classes import Abstract2DClass
+from ._grid_search_utils import vmaped_angle_search_with_ctf
+from ._init_strategies import initialize_classes
 from ._jax_util import (
     _compute_mv,
 )
+
+
+@eqx.filter_jit
+@eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, None))
+@eqx.filter_vmap(in_axes=(None, None, None, 0, 0, 0, None, None))
+def vmaped_angle_search_with_ctf_hart(
+    image: Complex[Array, " y_dim x_dim"],
+    ctf: Float[Array, " y_dim x_dim"],
+    assignment: Int[Array, ""],
+    angle: Float[Array, ""],
+    class_average: Class2DAveraging,
+    class_idx: Int[Array, ""],
+    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
+    mask_operator: FourierMask,
+) -> Float[Array, ""]:
+    mult_fact = jax.lax.cond(
+        class_idx != assignment,
+        lambda _: 0.0,
+        lambda _: -1.0,
+        operand=None,
+    )
+    rotation_op = RotateFFT(angle, angle_grid_search.frequency_grid, dtype=image.dtype)
+    adj_ctf2 = _compute_mv(angle, jnp.abs(ctf) ** 2, angle_grid_search.frequency_grid)
+
+    pert_class_avg = Class2DAverage(
+        lhs=class_average.lhs + mult_fact * adj_ctf2,
+        rhs=class_average.rhs + mult_fact * rotation_op.adj_mv(ctf * image),
+    ).get(mask_operator)
+
+    return angle_grid_search.search(image, pert_class_avg, ctf)
 
 
 class HartiganClusterAssigner(BaseClassAssignment):
@@ -80,7 +110,7 @@ class Hartigan2DClass(Abstract2DClass):
         ctfs: Float[Array, "n_images y_dim x_dim"],
         mask_operator: FourierMask,
         image_config: BasicImageConfig,
-        init_method: Literal["kmeans++", "random", "random partition"],
+        init_method: Literal["kmeans++", "random centers", "random partition"],
         *,
         n_images_in_parallel: int = 1,
     ):
@@ -116,53 +146,24 @@ class Hartigan2DClass(Abstract2DClass):
             mask_operator=mask_operator,
         )
 
-        # if init_method == "kmeans++":
-        #     initial_class_avgs = kmeans_plusplus_init(
-        #         images_subset,
-        #         self.n_classes,
-        #         key_init,
-        #         self.angle_grid_search,
-        #         frequency_grid=frequency_grid,
-        #         n_images_in_parallel=n_images_in_parallel,
-        #     )
-        # elif init_method == "random":
-        initial_class_avgs = jr.choice(
-            key_init, images_subset, (self.n_classes,), replace=False
-        )
-        # elif init_method == "random partition":
-        #     initial_class_avgs = random_partition_init(
-        #         key_init,
-        #         images_subset,
-        #         self.n_classes,
-        #         kmeans_averager=class2d_averaging,
-        #         n_images_in_parallel=n_images_in_parallel,
-        #     ).get(mask_operator)
-        #     lp_filter = LowpassFilter(
-        #         image_config.get_frequency_grid(physical=True),
-        #         frequency_cutoff=1 / 60,  # 60A resolution cutoff
-        #         grid_spacing=image_config.pixel_size,
-        #     )
-        #     filter_fn = eqx.filter_vmap(
-        #         lambda x: cxim.irfftn(lp_filter(cxim.rfftn(x))), in_axes=0
-        #     )
-        #     initial_class_avgs = filter_fn(initial_class_avgs)
-
-        # else:
-        #     raise ValueError(f"Invalid init_method: {init_method}")
-
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search_with_ctf(
-                x[0], x[1], initial_class_avgs, self.angle_grid_search
-            ),
-            xs=(images_subset, ctfs_subset),
-            batch_size=n_images_in_parallel,
+        initial_class_avgs = initialize_classes(
+            init_method=init_method,
+            key=key_init,
+            images=images_subset,
+            ctfs=ctfs_subset,
+            n_classes=self.n_classes,
+            angle_grid_search=self.angle_grid_search,
+            mask_operator=mask_operator,
+            class2d_averaging=class2d_averaging,
+            lloyd_assigner=lloyd_assigner,
+            image_config=image_config,
+            n_images_in_parallel=n_images_in_parallel,
         )
         # angles = jnp.zeros((images.shape[0], self.n_classes))
 
         class_averages, assignments, n_iters = _run_2dclass_hartigan_kmeans(
             images_subset,
             ctfs_subset,
-            angles,
             initial_class_avgs,
             lloyd_assigner,
             hart_assigner,
@@ -192,14 +193,14 @@ def _compute_hartigan_score_single(
     image: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
-    mra_class_avg: Class2DAverage,
-    centroid_idx: Int[Array, ""],
+    class_average: Class2DAverage,
+    class_idx: Int[Array, ""],
     assignment: Int[Array, ""],
     frequency_grid: Float[Array, "y_dim x_dim 2"],
     mask_operator: FourierMask,
 ):
     sign = jax.lax.cond(
-        centroid_idx != assignment,
+        class_idx != assignment,
         lambda _: 1.0,
         lambda _: -1.0,
         operand=None,
@@ -207,15 +208,17 @@ def _compute_hartigan_score_single(
     rotation_op = RotateFFT(angle, frequency_grid, dtype=image.dtype)
     adj_ctf2 = _compute_mv(angle, jnp.abs(ctf) ** 2, frequency_grid)
 
-    class_avg = mra_class_avg.get(mask_operator)
-
     pert_class_avg = Class2DAverage(
-        lhs=mra_class_avg.lhs + sign * adj_ctf2,
-        rhs=mra_class_avg.rhs + sign * rotation_op.adj_mv(ctf * image),
+        lhs=class_average.lhs + sign * adj_ctf2,
+        rhs=class_average.rhs + sign * rotation_op.adj_mv(ctf * image),
     ).get(mask_operator)
 
     perturbation_norm = jnp.sum(
-        jnp.abs(jnp.sqrt(mra_class_avg.lhs) * (class_avg - pert_class_avg)) ** 2,
+        jnp.abs(
+            jnp.sqrt(class_average.lhs)
+            * (class_average.get(mask_operator) - pert_class_avg)
+        )
+        ** 2,
         axis=(-2, -1),
     )
 
@@ -223,6 +226,11 @@ def _compute_hartigan_score_single(
         jnp.abs(image - mask_operator(ctf * rotation_op.mv(pert_class_avg))) ** 2,
         axis=(-2, -1),
     )
+
+    # distance_to_perturbed = jnp.sum(
+    #     jnp.abs(mask_operator(image - ctf * rotation_op.mv(pert_class_avg))) ** 2,
+    #     axis=(-2, -1),
+    # )
 
     hartigan_score = distance_to_perturbed + sign * perturbation_norm
 
@@ -235,22 +243,22 @@ def _compute_hartigan_score(
     image: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
-    mra_class_avg: Class2DAverage,
-    centroid_idx: Int[Array, ""],
+    class_avg: Class2DAverage,
+    class_idx: Int[Array, ""],
     cluster_population: Int[Array, ""],
     assignment: Int[Array, ""],
     frequency_grid: Float[Array, "y_dim x_dim 2"],
     mask_operator: FourierMask,
 ):
     return jax.lax.cond(
-        jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
+        jnp.logical_and(class_idx == assignment, cluster_population <= 1),
         lambda _: -jnp.inf,
         lambda _: _compute_hartigan_score_single(
             image,
             ctf,
             angle,
-            mra_class_avg,
-            centroid_idx,
+            class_avg,
+            class_idx,
             assignment,
             frequency_grid,
             mask_operator,
@@ -296,7 +304,6 @@ def _compute_assignments_bhartigan(
 def _run_2dclass_hartigan_kmeans(
     images: Complex[Array, "n_images y_dim x_dim"],
     ctfs: Float[Array, "n_images y_dim x_dim"],
-    angles: Float[Array, "n_images n_classes"],
     initial_class_avgs: Float[Array, "n_classes y_dim x_dim"],
     lloyd_assigner: LloydClusterAssigner,
     hart_assigner: HartiganClusterAssigner,
@@ -310,6 +317,13 @@ def _run_2dclass_hartigan_kmeans(
     n_classes = initial_class_avgs.shape[0]
     # centroids = class2d_averaging.mask_operator(centroids)
 
+    angles = filter_bmap(
+        lambda x: vmaped_angle_search_with_ctf(
+            x[0], x[1], initial_class_avgs, angle_grid_search
+        ),
+        xs=(images, ctfs),
+        batch_size=n_images_in_parallel,
+    )
     # preliminary Lloyd run
     assignments = lloyd_assigner(
         images,
@@ -320,19 +334,21 @@ def _run_2dclass_hartigan_kmeans(
     )
     # class_avgs = class2d_averaging(
     #     images,
+    #     ctfs,
     #     angles,
     #     assignments,
     #     n_images_in_parallel=n_images_in_parallel,
     # )
     # angles = filter_bmap(
-    #     lambda x: vmaped_angle_search(
-    #         x, class_avgs.get(mask_operator), angle_grid_search
+    #     lambda x: vmaped_angle_search_with_ctf(
+    #         x[0], x[1], class_avgs.get(mask_operator), angle_grid_search
     #     ),
-    #     xs=images,
+    #     xs=(images, ctfs),
     #     batch_size=n_images_in_parallel,
     # )
     # assignments = lloyd_assigner(
     #     images,
+    #     ctfs,
     #     angles,
     #     class_avgs.get(mask_operator),
     #     n_images_in_parallel=n_images_in_parallel,
@@ -359,6 +375,21 @@ def _run_2dclass_hartigan_kmeans(
             xs=(images, ctfs),
             batch_size=n_images_in_parallel,
         )
+
+        # angles = filter_bmap(
+        #     lambda x: vmaped_angle_search_with_ctf_hart(
+        #         x[0],
+        #         x[1],
+        #         x[2],
+        #         x[3],
+        #         class_avgs,
+        #         jnp.arange(n_classes),
+        #         angle_grid_search,
+        #         mask_operator,
+        #     ),
+        #     xs=(images, ctfs, assignments, angles),
+        #     batch_size=n_images_in_parallel,
+        # )
 
         assignments = hart_assigner(
             images=images,

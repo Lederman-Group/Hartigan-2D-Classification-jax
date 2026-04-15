@@ -1,4 +1,5 @@
 import abc
+from typing import Any
 from typing_extensions import override
 
 import cryojax.ndimage as cxim
@@ -32,6 +33,7 @@ class AbstractHierarchicalAngleSearch(AbstractGridSearch, strict=True):
         angle: Float[Array, ""],
         x_target: Float[Array, " y_dim x_dim"] | Complex[Array, " y_dim x_dim"],
         x_ref: Float[Array, " y_dim x_dim"] | Complex[Array, " y_dim x_dim"],
+        filter: Any,
     ) -> Float[Array, ""]:
         raise NotImplementedError
 
@@ -49,6 +51,7 @@ class AbstractHierarchicalAngleSearch(AbstractGridSearch, strict=True):
         self,
         target_image: Float[Array, "y_dim x_dim"] | Complex[Array, "y_dim x_dim"],
         ref_image: Float[Array, "y_dim x_dim"] | Complex[Array, "y_dim x_dim"],
+        filter: Any = None,
     ) -> Float[Array, ""]:
         raise NotImplementedError
 
@@ -87,10 +90,14 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         angle: Float[Array, ""],
         x_target: Float[Array, " y_dim x_dim"],
         x_ref: Float[Array, " y_dim x_dim"],
+        filter: Any,
     ) -> Float[Array, ""]:
+        if filter is None:
+            filter = jnp.ones_like(x_ref)
+
         rotation_op = Rotate(angle, self.coordinate_grid, x_ref.dtype)
 
-        x_ref_rot = self.mask_operator(rotation_op.mv(x_ref))
+        x_ref_rot = self.mask_operator(filter * rotation_op.mv(x_ref))
         x_target_masked = self.mask_operator(x_target)
 
         num = jnp.abs(jnp.sum(x_target_masked * x_ref_rot))
@@ -127,12 +134,14 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
         self,
         target_image: Float[Array, "y_dim x_dim"],
         ref_image: Float[Array, "y_dim x_dim"],
+        filter: Any = None,
     ) -> Float[Array, ""]:
-        loss_fn = eqx.filter_vmap(self.loss_fn, in_axes=(0, None, None))
+        loss_fn = eqx.filter_vmap(self.loss_fn, in_axes=(0, None, None, None))
         losses = loss_fn(
             self.base_angles,
             target_image,
             ref_image,
+            filter,
         )
 
         next_ind, next_angles = _get_best_neighbors(
@@ -147,6 +156,7 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
                 next_angles,
                 target_image,
                 ref_image,
+                filter,
             )
 
             next_ind, next_angles = self.step(losses, next_ind, curr_res)
@@ -156,6 +166,7 @@ class RealSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, strict=T
             next_angles,
             target_image,
             ref_image,
+            filter,
         )
         best_angle = next_angles[losses.argmax()]
         return best_angle
@@ -195,6 +206,7 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         angle: Float[Array, ""],
         x_target: Complex[Array, " y_dim x_dim"],
         x_ref: Complex[Array, " y_dim x_dim"],
+        filter: Any,
     ) -> Float[Array, ""]:
         """
         Compute the loss for a given rotation angle by rotating the reference image.
@@ -207,9 +219,12 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         - `x_ref`:
             The reference image in Fourier space.
         """
+        if filter is None:
+            filter = jnp.ones_like(x_ref)
+
         rotation_op = RotateFFT(angle, self.frequency_grid, x_ref.dtype)
 
-        x_ref_rot = self.mask_operator(rotation_op.mv(x_ref))
+        x_ref_rot = self.mask_operator(filter * rotation_op.mv(x_ref))
         x_target_masked = self.mask_operator(x_target)
 
         return _max_cross_correlation_loss(x_target_masked, x_ref_rot)
@@ -234,12 +249,14 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
         self,
         target_image: Complex[Array, "y_dim x_dim"],
         ref_image: Complex[Array, "y_dim x_dim"],
+        filter: Any = None,
     ) -> Float[Array, ""]:
-        loss_fn = eqx.filter_vmap(self.loss_fn, in_axes=(0, None, None))
+        loss_fn = eqx.filter_vmap(self.loss_fn, in_axes=(0, None, None, None))
         losses = loss_fn(
             self.base_angles,
             target_image,
             ref_image,
+            filter,
         )
 
         next_ind, next_angles = _get_best_neighbors(
@@ -254,6 +271,7 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
                 next_angles,
                 target_image,
                 ref_image,
+                filter,
             )
 
             next_ind, next_angles = self.step(losses, next_ind, curr_res)
@@ -263,6 +281,7 @@ class FourierSpaceHierarchicalAngleSearch(AbstractHierarchicalAngleSearch, stric
             next_angles,
             target_image,
             ref_image,
+            filter,
         )
         best_angle = next_angles[losses.argmax()]
         return best_angle

@@ -48,7 +48,7 @@ class Class2DAveraging(eqx.Module):
 
     def __call__(
         self,
-        images_fft: Complex[Array, "y_dim x_dim"],
+        images_fft: Complex[Array, "n_images y_dim x_dim"],
         ctfs: Float[Array, "n_images y_dim x_dim"],
         angles: Float[Array, "n_images n_classes"],
         assignments: Int[Array, " n_images"],

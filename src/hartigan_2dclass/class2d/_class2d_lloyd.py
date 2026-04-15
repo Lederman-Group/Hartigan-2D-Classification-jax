@@ -1,7 +1,6 @@
 from typing import Literal
 
 import cryojax.ndimage as cxim
-import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 from cryojax.jax_util import filter_bmap
@@ -14,51 +13,11 @@ from hartigan_2dclass.grid_search import (
 )
 from hartigan_2dclass.operators import FourierMask
 
+from ._assignment import LloydClusterAssigner
 from ._averaging import Class2DAveraging
-from ._base_classes import Abstract2DClass, BaseClassAssignment
-
-# from ._init_strategies import kmeans_plusplus_init, random_partition_init
-from ._jax_util import (
-    _compute_mv,
-)
-
-
-@eqx.filter_jit
-@eqx.filter_vmap(in_axes=(0, 0, None, None))
-@eqx.filter_vmap(in_axes=(None, None, 0, None))
-def vmaped_angle_search_with_ctf(
-    exp_image: Float[Array, " y_dim x_dim"] | Complex[Array, " y_dim x_dim"],
-    ctf: Float[Array, " y_dim x_dim"],
-    class_average: Float[Array, " y_dim x_dim"] | Complex[Array, " y_dim x_dim"],
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
-) -> Float[Array, ""]:
-    return angle_grid_search.search(exp_image, ctf * class_average)
-
-
-class LloydClusterAssigner(BaseClassAssignment):
-    """Class for assigning clusters in K-means clustering using Lloyd's algorithm."""
-
-    frequency_grid: Float[Array, "y_dim x_dim 2"]
-    mask_operator: FourierMask
-
-    def __call__(
-        self,
-        images: Complex[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
-        angles: Float[Array, "n_images n_classes"],
-        class_averages_as_array: Complex[Array, "n_classes y_dim x_dim"],
-        *,
-        n_images_in_parallel: int = 1,
-    ) -> Int[Array, " n_images"]:
-        return _compute_lloyd_assignments(
-            images,
-            ctfs,
-            angles,
-            class_averages_as_array,
-            self.frequency_grid,
-            self.mask_operator,
-            n_images_in_parallel=n_images_in_parallel,
-        )
+from ._base_classes import Abstract2DClass
+from ._grid_search_utils import vmaped_angle_search_with_ctf
+from ._init_strategies import initialize_classes
 
 
 class Lloyd2DClass(Abstract2DClass):
@@ -86,7 +45,7 @@ class Lloyd2DClass(Abstract2DClass):
         ctfs: Float[Array, "n_images y_dim x_dim"],
         mask_operator: FourierMask,
         image_config: BasicImageConfig,
-        init_method: Literal["kmeans++", "random", "random partition"],
+        init_method: Literal["kmeans++", "random centers", "random partition"],
         *,
         n_images_in_parallel: int = 1,
     ):
@@ -117,39 +76,19 @@ class Lloyd2DClass(Abstract2DClass):
             frequency_grid=frequency_grid,
         )
 
-        # if init_method == "kmeans++":
-        #     initial_class_avgs = kmeans_plusplus_init(
-        #         images_subset,
-        #         self.n_classes,
-        #         key_init,
-        #         self.angle_grid_search,
-        #         frequency_grid=frequency_grid,
-        #         n_images_in_parallel=n_images_in_parallel,
-        #     )
-        # elif init_method == "random":
-        initial_class_avgs = jr.choice(
-            key_init, images_subset, (self.n_classes,), replace=False
+        initial_class_avgs = initialize_classes(
+            init_method=init_method,
+            key=key_init,
+            images=images_subset,
+            ctfs=ctfs_subset,
+            n_classes=self.n_classes,
+            angle_grid_search=self.angle_grid_search,
+            mask_operator=mask_operator,
+            class2d_averaging=class2d_averaging,
+            lloyd_assigner=lloyd_assigner,
+            image_config=image_config,
+            n_images_in_parallel=n_images_in_parallel,
         )
-        # elif init_method == "random partition":
-        #     initial_class_avgs = random_partition_init(
-        #         key_init,
-        #         images_subset,
-        #         self.n_classes,
-        #         kmeans_averager=class2d_averaging,
-        #         n_images_in_parallel=n_images_in_parallel,
-        #     ).get(mask_operator)
-        #     lp_filter = LowpassFilter(
-        #         image_config.get_frequency_grid(physical=True),
-        #         frequency_cutoff=1 / 60,  # 60A resolution cutoff
-        #         grid_spacing=image_config.pixel_size,
-        #     )
-        #     filter_fn = eqx.filter_vmap(
-        #         lambda x: cxim.irfftn(lp_filter(cxim.rfftn(x))), in_axes=0
-        #     )
-        #     initial_class_avgs = filter_fn(initial_class_avgs)
-
-        # else:
-        #     raise ValueError(f"Invalid init_method: {init_method}")
 
         angles = filter_bmap(
             lambda x: vmaped_angle_search_with_ctf(
@@ -242,30 +181,6 @@ def _run_2dclass_lloyd_kmeans(
             break
         old_assignments = assignments.copy()
     return class_avgs_as_array, assignments, n_iters
-
-
-@eqx.filter_jit
-def _compute_lloyd_assignments(
-    images_fft: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    angles: Float[Array, "n_images n_classes"],
-    centroids: Complex[Array, "n_classes y_dim x_dim"],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
-    mask_op: FourierMask,
-    n_images_in_parallel: int,
-):
-    @eqx.filter_vmap(in_axes=(0, 0, 0, None))
-    @eqx.filter_vmap(in_axes=(None, None, 0, 0))
-    def _compute_distance(image, ctf, angle, centroid):
-        diff_image = image - mask_op(ctf * _compute_mv(angle, centroid, frequency_grid))
-        return jnp.sum((diff_image * jnp.conj(diff_image)).real)
-
-    distances = filter_bmap(
-        lambda x: _compute_distance(x[0], x[1], x[2], centroids),
-        xs=(images_fft, ctfs, angles),
-        batch_size=n_images_in_parallel,
-    )
-    return jnp.argmin(distances, axis=1)
 
 
 def _compute_final_classes(
