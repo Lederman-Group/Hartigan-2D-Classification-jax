@@ -80,3 +80,4 @@ include = ["hartigan_2dclass", "tests"]
 
 [project.scripts]
 simulate_data = "hartigan_2dclass.commands.simulate_data:main_cli"
+run_2d_classification = "hartigan_2dclass.commands.run_2d_classification:main_cli"

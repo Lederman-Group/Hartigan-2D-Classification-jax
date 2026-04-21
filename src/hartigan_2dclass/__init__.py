@@ -2,6 +2,7 @@ from . import (
     class2d as class2d,
     grid_search as grid_search,
     kmeans as kmeans,
+    metrics as metrics,
     mra as mra,
     operators as operators,
 )

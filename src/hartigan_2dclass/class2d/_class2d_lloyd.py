@@ -76,6 +76,7 @@ class Lloyd2DClass(Abstract2DClass):
             frequency_grid=frequency_grid,
         )
 
+        print("Initializing class averages...")
         initial_class_avgs = initialize_classes(
             init_method=init_method,
             key=key_init,
@@ -90,6 +91,7 @@ class Lloyd2DClass(Abstract2DClass):
             n_images_in_parallel=n_images_in_parallel,
         )
 
+        print("Estimating angles for initial classes")
         angles = filter_bmap(
             lambda x: vmaped_angle_search_with_ctf(
                 x[0], x[1], initial_class_avgs, self.angle_grid_search
@@ -100,6 +102,7 @@ class Lloyd2DClass(Abstract2DClass):
         # n_classes = initial_class_avgs.shape[0]
         # angles = jnp.zeros((images_subset.shape[0], n_classes))
 
+        print("Running Lloyd's algorithm for 2D classification...")
         class_averages, _, n_iters = _run_2dclass_lloyd_kmeans(
             images_subset,
             ctfs_subset,
@@ -112,7 +115,8 @@ class Lloyd2DClass(Abstract2DClass):
             n_images_in_parallel=n_images_in_parallel,
         )
 
-        class_averages, assignments = _compute_final_classes(
+        print("Computing final class averages and assignments...")
+        class_averages, assignments, angles = _compute_final_classes(
             images,
             ctfs,
             class_averages,
@@ -124,7 +128,7 @@ class Lloyd2DClass(Abstract2DClass):
 
         class_averages = cxim.ifftn(class_averages, axes=(-2, -1)).real
 
-        return class_averages, assignments, n_iters
+        return class_averages, assignments, n_iters, angles
 
 
 def _run_2dclass_lloyd_kmeans(
@@ -218,4 +222,4 @@ def _compute_final_classes(
         n_images_in_parallel=n_images_in_parallel,
     ).get(lloyd_assigner.mask_operator)
 
-    return class_averages, assignments
+    return class_averages, assignments, angles

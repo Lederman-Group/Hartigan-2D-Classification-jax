@@ -174,7 +174,8 @@ class Hartigan2DClass(Abstract2DClass):
             n_images_in_parallel=n_images_in_parallel,
         )
 
-        class_averages, assignments = _compute_final_classes(
+        print("Computing final class averages and assignments...")
+        class_averages, assignments, angles = _compute_final_classes(
             images,
             ctfs,
             class_averages,
@@ -185,7 +186,7 @@ class Hartigan2DClass(Abstract2DClass):
         )
 
         class_averages = cxim.ifftn(class_averages, axes=(-2, -1)).real
-        return class_averages, assignments, n_iters
+        return class_averages, assignments, n_iters, angles
 
 
 #### Assignment utils ####
@@ -317,6 +318,7 @@ def _run_2dclass_hartigan_kmeans(
     n_classes = initial_class_avgs.shape[0]
     # centroids = class2d_averaging.mask_operator(centroids)
 
+    print("Estimating angles for initial classes")
     angles = filter_bmap(
         lambda x: vmaped_angle_search_with_ctf(
             x[0], x[1], initial_class_avgs, angle_grid_search
@@ -324,6 +326,8 @@ def _run_2dclass_hartigan_kmeans(
         xs=(images, ctfs),
         batch_size=n_images_in_parallel,
     )
+
+    print("Running Hartigan's algorithm for 2D classification...")
     # preliminary Lloyd run
     assignments = lloyd_assigner(
         images,
@@ -447,4 +451,4 @@ def _compute_final_classes(
         n_images_in_parallel=n_images_in_parallel,
     ).get(lloyd_assigner.mask_operator)
 
-    return class_averages, assignments
+    return class_averages, assignments, angles
