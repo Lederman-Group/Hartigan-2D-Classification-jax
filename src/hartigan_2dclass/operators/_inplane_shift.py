@@ -1,13 +1,11 @@
-from typing import ClassVar
-from typing_extensions import override
-
+import equinox as eqx
 import jax.numpy as jnp
 from cryojax.jax_util import NDArrayLike
-from cryojax.ndimage import AbstractImageTransform, FourierPhaseShifts
+from cryojax.ndimage import FourierPhaseShifts
 from jaxtyping import Array, Complex, Float
 
 
-class PhaseShiftFFT(AbstractImageTransform, strict=True):
+class PhaseShiftFFT(eqx.Module):
     """Apply a phase shift to an image in Fourier space, effectively
     applying an in-plane shift to the image in real space. Only square
     images are supported.
@@ -31,14 +29,12 @@ class PhaseShiftFFT(AbstractImageTransform, strict=True):
         ```
     """
 
-    translation_operator: Complex[Array, "_ _ _"] | Complex[Array, "_ _"]
-
-    is_real_space: ClassVar[bool] = False
+    translation_operator: Complex[Array, "y_dim x_dim"]
 
     def __init__(
         self,
         offset: Float[NDArrayLike, "2"],
-        frequency_grid: Float[NDArrayLike, "_ _ 2"],
+        frequency_grid: Float[NDArrayLike, "y_dim x_dim 2"],
     ):
         """**Arguments:**
 
@@ -58,10 +54,7 @@ class PhaseShiftFFT(AbstractImageTransform, strict=True):
             jnp.asarray(frequency_grid, dtype=float)
         )
 
-    @override
-    def __call__(
-        self, image: Complex[Array, "y_dim x_dim"] | Complex[Array, "z_dim y_dim x_dim"]
-    ) -> Complex[Array, "y_dim x_dim"] | Complex[Array, "z_dim y_dim x_dim"]:
+    def mv(self, image: Complex[Array, "y_dim x_dim"]) -> Complex[Array, "y_dim x_dim"]:
         """Apply the phase shift to the input image in Fourier space.
 
         **Arguments:**
@@ -82,6 +75,29 @@ class PhaseShiftFFT(AbstractImageTransform, strict=True):
             )
 
         return image * self.translation_operator
+
+    def adj_mv(
+        self, image: Complex[Array, "y_dim x_dim"]
+    ) -> Complex[Array, "y_dim x_dim"]:
+        """Apply the adjoint of the phase shift to the input image in Fourier space.
+
+        **Arguments:**
+
+        - `image`:
+            The input image in Fourier space.
+        **Returns:**
+
+            The adjoint phase shifted image in Fourier space.
+        """
+        if image.shape != self.translation_operator.shape:
+            raise ValueError(
+                "The image passed to `PhaseShiftFFT` did not have a valid "
+                f"shape. The shape of the image was {image.shape}, "
+                "but that of the translation operator was "
+                f"{self.translation_operator.shape}."
+            )
+
+        return image * jnp.conj(self.translation_operator)
 
 
 def _is_square_fft_grid(grid, only_2d: bool = False):

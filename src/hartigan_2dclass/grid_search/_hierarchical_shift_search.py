@@ -154,7 +154,7 @@ def _compute_correlation(
     frequency_grid: Float[Array, "y_dim x_dim 2"],
 ):
     shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
-    shifted_template_fft = shift_op(template_fft)
+    shifted_template_fft = shift_op.mv(template_fft)
 
     image_fft_m = mask_operator(image_fft)
     template_fft_m = mask_operator(shifted_template_fft)

@@ -1,5 +1,3 @@
-from typing import Literal
-
 import cryojax.ndimage as cxim
 import equinox as eqx
 import jax.numpy as jnp
@@ -10,40 +8,101 @@ from jaxtyping import Array, Float, Int, PRNGKeyArray
 from tqdm import tqdm
 
 from hartigan_2dclass.grid_search import (
-    RealSpaceHierarchicalAngleSearch,
-    vmaped_angle_search,
+    RealSpaceHierarchicalSE3Search,
 )
-from hartigan_2dclass.operators import LowpassFilter, RealMask
+from hartigan_2dclass.operators import PhaseShiftFFT, RealMask, Rotate
 
-from ._averaging import MRAAveraging
+from ._averaging import MRAAveraging, MRAClassAverage
 from ._base_classes import AbstractMRA, BaseClusterAssigner
-from ._init_strategies import kmeans_plusplus_init, random_partition_init
-from ._jax_util import (
-    _compute_mv,
-)
+from ._init_strategies import initialize_classes
+
+
+@eqx.filter_vmap(in_axes=(None, 0, None, None, None))
+def _search_angles_and_shifts(
+    image: Float[Array, "y_dim x_dim"],
+    class_avg: Float[Array, "y_dim x_dim"],
+    se3_grid_search: RealSpaceHierarchicalSE3Search,
+    n_angles_in_parallel: int,
+    n_shifts_in_parallel: int,
+) -> tuple[Float[Array, " n_classes"], Float[Array, "n_classes 2"]]:
+    angles, shifts = se3_grid_search.search(
+        image,
+        class_avg,
+        n_angles_in_parallel=n_angles_in_parallel,
+        n_shifts_in_parallel=n_shifts_in_parallel,
+    )
+    return angles, shifts
+
+
+@eqx.filter_vmap(in_axes=(0, None, None, None, None, None))
+def _search_angles_and_shifts_all_classes(
+    image: Float[Array, "y_dim x_dim"],
+    class_avgs: Float[Array, "n_classes y_dim x_dim"],
+    se3_grid_search: RealSpaceHierarchicalSE3Search,
+    n_classes_in_parallel: int,
+    n_angles_in_parallel: int,
+    n_shifts_in_parallel: int,
+) -> tuple[Float[Array, "n_classes n_classes"], Float[Array, "n_classes n_classes 2"]]:
+    return filter_bmap(
+        lambda x: _search_angles_and_shifts(
+            image, x, se3_grid_search, n_angles_in_parallel, n_shifts_in_parallel
+        ),
+        xs=class_avgs,
+        batch_size=n_classes_in_parallel,
+    )
+
+
+@eqx.filter_jit
+def _search_angles_and_shifts_all_images(
+    images: Float[Array, "n_images y_dim x_dim"],
+    class_avgs: Float[Array, "n_classes y_dim x_dim"],
+    se3_grid_search: RealSpaceHierarchicalSE3Search,
+    n_images_in_parallel: int,
+    n_classes_in_parallel: int,
+    n_angles_in_parallel: int,
+    n_shifts_in_parallel: int,
+) -> tuple[Float[Array, "n_images n_classes"], Float[Array, "n_images n_classes 2"]]:
+    return filter_bmap(
+        lambda x: _search_angles_and_shifts_all_classes(
+            x,
+            class_avgs,
+            se3_grid_search,
+            n_classes_in_parallel,
+            n_angles_in_parallel,
+            n_shifts_in_parallel,
+        ),
+        xs=images,
+        batch_size=n_images_in_parallel,
+    )
 
 
 class LloydClusterAssigner(BaseClusterAssigner):
     """Class for assigning clusters in K-means clustering using Lloyd's algorithm."""
 
     coordinate_grid: Float[Array, "y_dim x_dim 2"]
+    frequency_grid: Float[Array, "y_dim x_dim 2"]
     mask_operator: RealMask
 
     def __call__(
         self,
         images: Float[Array, "n_images y_dim x_dim"],
         angles: Float[Array, "n_images n_classes"],
+        shifts: Float[Array, "n_images n_classes 2"],
         class_averages_as_array: Float[Array, "n_classes y_dim x_dim"],
         *,
         n_images_in_parallel: int = 1,
+        n_classes_in_parallel: int = 1,
     ) -> Int[Array, " n_images"]:
         return _compute_lloyd_assignments(
             images,
             angles,
+            shifts,
             class_averages_as_array,
             self.coordinate_grid,
+            self.frequency_grid,
             self.mask_operator,
             n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
         )
 
 
@@ -51,14 +110,14 @@ class LloydMRA(AbstractMRA):
     max_iters: int
     batch_size_per_class: int
     n_clusters: int
-    angle_grid_search: RealSpaceHierarchicalAngleSearch
+    angle_grid_search: RealSpaceHierarchicalSE3Search
 
     def __init__(
         self,
         max_iters: int,
         batch_size_per_class: int,
         n_clusters: int,
-        angle_grid_search: RealSpaceHierarchicalAngleSearch,
+        angle_grid_search: RealSpaceHierarchicalSE3Search,
     ):
         self.max_iters = max_iters
         self.batch_size_per_class = batch_size_per_class
@@ -71,12 +130,52 @@ class LloydMRA(AbstractMRA):
         images: Float[Array, "n_images y_dim x_dim"],
         mask_operator: RealMask,
         image_config: BasicImageConfig,
-        init_method: Literal["kmeans++", "random", "random partition"],
         *,
         n_images_in_parallel: int = 1,
-    ):
+        n_classes_in_parallel: int = 1,
+        n_angles_in_parallel: int = 1,
+        n_shifts_in_parallel: int = 1,
+    ) -> tuple[
+        Float[Array, "n_classes y_dim x_dim"],
+        Int[Array, " n_images"],
+        Float[Array, "n_images n_classes"],
+        Float[Array, "n_images n_classes 2"],
+        int,
+    ]:
+        """
+        Run Multireference Alignment using Lloyd's algorithm for K-means clustering.
+
+        **Arguments:**
+        - `key`: JAX PRNG key for random number generation.
+        - `images`: A batch of 2D images to be classified,
+            with shape (n_images, y_dim, x_dim).
+        - `mask_operator`: A RealMask operator to apply to class
+            averages during distance computation.
+        - `image_config`: Configuration object containing image properties
+            like pixel size and dimensions.
+        - `n_images_in_parallel`: Number of images to process in parallel
+            during assignment and averaging.
+        - `n_classes_in_parallel`: Number of classes to process in parallel
+            during assignment and averaging.
+        - `n_angles_in_parallel`: Number of angles to process in parallel
+            during angle search.
+        - `n_shifts_in_parallel`: Number of shifts to process in parallel
+            during shift search.
+
+        **Returns:**
+        - `class_averages`: The final class averages after convergence,
+            with shape (n_classes, y_dim, x_dim).
+        - `assignments`: An array of shape (n_images,) containing the
+            assigned class index for each image.
+        - `angles`: An array of shape (n_images, n_classes) containing the
+            optimal in-plane rotation angle for each image and class.
+        - `shifts`: An array of shape (n_images, n_classes, 2) containing the
+            optimal x and y shifts for each image and class.
+        - `n_iters`: The number of iterations taken to converge.
+        """
         key_data, key_init = jr.split(key)
         coordinate_grid = image_config.get_coordinate_grid(physical=False)
+        frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
 
         subset_size = self.n_clusters * self.batch_size_per_class
         if subset_size < images.shape[0]:
@@ -91,120 +190,138 @@ class LloydMRA(AbstractMRA):
 
         lloyd_assigner = LloydClusterAssigner(
             coordinate_grid=coordinate_grid,
+            frequency_grid=frequency_grid,
             mask_operator=mask_operator,
         )
         kmeans_averaging = MRAAveraging(
             n_clusters=self.n_clusters,
-            coordinate_grid=coordinate_grid,
+            image_config=image_config,
         )
 
-        if init_method == "kmeans++":
-            initial_class_avgs = kmeans_plusplus_init(
-                images_subset,
-                self.n_clusters,
-                key_init,
-                self.angle_grid_search,
-                coordinate_grid=coordinate_grid,
-                n_images_in_parallel=n_images_in_parallel,
-            )
-        elif init_method == "random":
-            initial_class_avgs = jr.choice(
-                key_init, images_subset, (self.n_clusters,), replace=False
-            )
-        elif init_method == "random partition":
-            initial_class_avgs = random_partition_init(
-                key_init,
-                images_subset,
-                self.n_clusters,
-                kmeans_averager=kmeans_averaging,
-                n_images_in_parallel=n_images_in_parallel,
-            ).get(mask_operator)
-            lp_filter = LowpassFilter(
-                image_config.get_frequency_grid(physical=True),
-                frequency_cutoff=1 / 60,  # 60A resolution cutoff
-                grid_spacing=image_config.pixel_size,
-            )
-            filter_fn = eqx.filter_vmap(
-                lambda x: cxim.irfftn(lp_filter(cxim.rfftn(x))), in_axes=0
-            )
-            initial_class_avgs = filter_fn(initial_class_avgs)
-
-        else:
-            raise ValueError(f"Invalid init_method: {init_method}")
-
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search(x, initial_class_avgs, self.angle_grid_search),
-            xs=images_subset,
-            batch_size=n_images_in_parallel,
-        )
-        # n_clusters = initial_class_avgs.shape[0]
-        # angles = jnp.zeros((images_subset.shape[0], n_clusters))
-
-        centers, _, n_iters = _run_mra_lloyd_kmeans(
+        print("Initializing classes")
+        initial_class_avgs = initialize_classes(
+            key_init,
             images_subset,
-            angles,
-            initial_class_avgs,
-            lloyd_assigner,
+            self.n_clusters,
+            mask_operator,
             kmeans_averaging,
-            max_iters=self.max_iters,
-            angle_grid_search=self.angle_grid_search,
+            image_config,
             n_images_in_parallel=n_images_in_parallel,
         )
 
-        centers, assignments = _compute_final_classes(
+        print("Running Lloyd's algorithm for MRA")
+        centers, _, n_iters = _run_mra_lloyd_kmeans(
+            images_subset,
+            initial_class_avgs,
+            lloyd_assigner,
+            kmeans_averaging,
+            image_config=image_config,
+            max_iters=self.max_iters,
+            angle_grid_search=self.angle_grid_search,
+            n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
+        )
+
+        print("Computing final classes")
+        centers, assignments, angles, shifts = _compute_final_classes(
             images,
             centers,
             lloyd_assigner,
             kmeans_averaging,
             angle_grid_search=self.angle_grid_search,
+            mask_operator=mask_operator,
+            image_config=image_config,
             n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
         )
 
-        return centers, assignments, n_iters
+        return centers, assignments, angles, shifts, n_iters
+
+
+@eqx.filter_vmap(in_axes=(0, None, None))
+def _compute_class_averages(
+    class_averages_as_object: MRAClassAverage,
+    mask_operator: RealMask,
+    image_config: BasicImageConfig,
+):
+    return class_averages_as_object.get(mask_operator, image_config)
 
 
 def _run_mra_lloyd_kmeans(
     images: Float[Array, "n_images y_dim x_dim"],
-    angles: Float[Array, "n_images n_classes"],
     initial_class_avgs: Float[Array, "n_classes y_dim x_dim"],
     lloyd_assigner: LloydClusterAssigner,
     kmeans_averaging: MRAAveraging,
-    angle_grid_search: RealSpaceHierarchicalAngleSearch,
+    angle_grid_search: RealSpaceHierarchicalSE3Search,
+    image_config: BasicImageConfig,
     max_iters: int,
+    *,
     n_images_in_parallel: int,
+    n_classes_in_parallel: int,
+    n_angles_in_parallel: int,
+    n_shifts_in_parallel: int,
 ) -> tuple[Float[Array, "n_classes y_dim x_dim"], Int[Array, " n_images"], int]:
     class_avgs_as_array = initial_class_avgs.copy()
     # class_avgs = lloyd_assigner.mask_operator(class_avgs)
 
+    angles, shifts = _search_angles_and_shifts_all_images(
+        images,
+        initial_class_avgs,
+        angle_grid_search,
+        n_images_in_parallel=n_images_in_parallel,
+        n_classes_in_parallel=n_classes_in_parallel,
+        n_angles_in_parallel=n_angles_in_parallel,
+        n_shifts_in_parallel=n_shifts_in_parallel,
+    )
+
     assignments = lloyd_assigner(
         images,
         angles,
+        shifts,
         class_avgs_as_array,
         n_images_in_parallel=n_images_in_parallel,
+        n_classes_in_parallel=n_classes_in_parallel,
     )
     old_assignments = assignments.copy()
     n_iters = 0
 
     for _ in tqdm(range(max_iters)):
         n_iters += 1
-        class_avgs_as_array = kmeans_averaging(
+        class_avgs_as_object = kmeans_averaging(
             images,
             angles,
+            shifts,
             assignments,
             n_images_in_parallel=n_images_in_parallel,
-        ).get(lloyd_assigner.mask_operator)
+        )
 
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search(x, class_avgs_as_array, angle_grid_search),
-            xs=images,
-            batch_size=n_images_in_parallel,
+        class_avgs_as_array = _compute_class_averages(
+            class_avgs_as_object,
+            lloyd_assigner.mask_operator,
+            image_config,
+        )
+
+        angles, shifts = _search_angles_and_shifts_all_images(
+            images,
+            class_avgs_as_array,
+            angle_grid_search,
+            n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
         )
 
         assignments = lloyd_assigner(
             images,
             angles,
+            shifts,
             class_avgs_as_array,
             n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
         )
 
         if jnp.all(assignments == old_assignments):
@@ -214,28 +331,78 @@ def _run_mra_lloyd_kmeans(
 
 
 ############# Assignment
+
+
+@eqx.filter_vmap(in_axes=(None, 0, 0, 0, None, None, None))
+def _compute_distance(
+    image: Float[Array, "y_dim x_dim"],
+    angle: Float[Array, ""],
+    shift: Float[Array, "2"],
+    class_avg: Float[Array, "y_dim x_dim"],
+    coordinate_grid: Float[Array, "y_dim x_dim 2"],
+    frequency_grid: Float[Array, "y_dim x_dim 2"],
+    mask_operator: RealMask,
+) -> Float[Array, ""]:
+    rotation_op = Rotate(angle, coordinate_grid, dtype=class_avg.dtype)
+    shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
+
+    transf_class_avg = rotation_op.mv(class_avg)
+    transf_class_avg = cxim.ifftn(shift_op.mv(cxim.fftn(transf_class_avg))).real
+    transf_class_avg = mask_operator(transf_class_avg)
+    return jnp.sum((image - transf_class_avg) ** 2)
+
+
+@eqx.filter_vmap(in_axes=(0, 0, 0, None, None, None, None, None))
+def _compute_distance_batch_class(
+    image: Float[Array, "y_dim x_dim"],
+    angles: Float[Array, " n_classes"],
+    shifts: Float[Array, "n_classes 2"],
+    class_avgs: Float[Array, "n_classes y_dim x_dim"],
+    coordinate_grid: Float[Array, "y_dim x_dim 2"],
+    frequency_grid: Float[Array, "y_dim x_dim 2"],
+    mask_operator: RealMask,
+    n_classes_in_parallel: int,
+) -> Float[Array, " n_classes"]:
+    return filter_bmap(
+        lambda x: _compute_distance(
+            image,
+            x[0],
+            x[1],
+            x[2],
+            coordinate_grid,
+            frequency_grid,
+            mask_operator,
+        ),
+        xs=(angles, shifts, class_avgs),
+        batch_size=n_classes_in_parallel,
+    )
+
+
 @eqx.filter_jit
 def _compute_lloyd_assignments(
     images: Float[Array, "n_images y_dim x_dim"],
     angles: Float[Array, "n_images n_classes"],
+    shifts: Float[Array, "n_images n_classes 2"],
     class_avgs: Float[Array, "n_classes y_dim x_dim"],
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
+    frequency_grid: Float[Array, "y_dim x_dim 2"],
     mask_operator: RealMask,
+    *,
     n_images_in_parallel: int,
-):
-    @eqx.filter_vmap(in_axes=(0, 0, None))
-    @eqx.filter_vmap(in_axes=(None, 0, 0))
-    def _compute_distance(image, angle, centroid):
-        rotated_centroid = mask_operator(_compute_mv(angle, centroid, coordinate_grid))
-        return jnp.sum((image - rotated_centroid) ** 2)
-
-        # num = jnp.abs(jnp.sum(image * rotated_centroid))
-        # denom = jnp.linalg.norm(image) * jnp.linalg.norm(rotated_centroid)
-        # return 1 - num / denom
-
+    n_classes_in_parallel: int,
+) -> Int[Array, " n_images"]:
     distances = filter_bmap(
-        lambda x: _compute_distance(x[0], x[1], class_avgs),
-        xs=(images, angles),
+        lambda x: _compute_distance_batch_class(
+            x[0],
+            x[1],
+            x[2],
+            class_avgs,
+            coordinate_grid,
+            frequency_grid,
+            mask_operator,
+            n_classes_in_parallel,
+        ),
+        xs=(images, angles, shifts),
         batch_size=n_images_in_parallel,
     )
     return jnp.argmin(distances, axis=1)
@@ -247,13 +414,28 @@ def _compute_final_classes(
     class_averages_as_array: Float[Array, "n_classes y_dim x_dim"],
     lloyd_assigner: LloydClusterAssigner,
     kmeans_averaging: MRAAveraging,
-    angle_grid_search: RealSpaceHierarchicalAngleSearch,
+    angle_grid_search: RealSpaceHierarchicalSE3Search,
+    mask_operator: RealMask,
+    image_config: BasicImageConfig,
+    *,
     n_images_in_parallel: int,
-):
-    angles = filter_bmap(
-        lambda x: vmaped_angle_search(x, class_averages_as_array, angle_grid_search),
-        xs=images,
-        batch_size=n_images_in_parallel,
+    n_classes_in_parallel: int,
+    n_angles_in_parallel: int,
+    n_shifts_in_parallel: int,
+) -> tuple[
+    Float[Array, "n_classes y_dim x_dim"],
+    Int[Array, " n_images"],
+    Float[Array, "n_images n_classes"],
+    Float[Array, "n_images n_classes 2"],
+]:
+    angles, shifts = _search_angles_and_shifts_all_images(
+        images,
+        class_averages_as_array,
+        angle_grid_search,
+        n_images_in_parallel=n_images_in_parallel,
+        n_classes_in_parallel=n_classes_in_parallel,
+        n_angles_in_parallel=n_angles_in_parallel,
+        n_shifts_in_parallel=n_shifts_in_parallel,
     )
     # n_clusters = class_averages_as_array.shape[0]
     # angles = jnp.zeros((images.shape[0], n_clusters))
@@ -261,15 +443,23 @@ def _compute_final_classes(
     assignments = lloyd_assigner(
         images,
         angles,
+        shifts,
         class_averages_as_array,
+        n_images_in_parallel=n_images_in_parallel,
+        n_classes_in_parallel=n_classes_in_parallel,
+    )
+    class_avgs_as_object = kmeans_averaging(
+        images,
+        angles,
+        shifts,
+        assignments,
         n_images_in_parallel=n_images_in_parallel,
     )
 
-    class_averages = kmeans_averaging(
-        images,
-        angles,
-        assignments,
-        n_images_in_parallel=n_images_in_parallel,
-    ).get(lloyd_assigner.mask_operator)
+    class_averages = _compute_class_averages(
+        class_avgs_as_object,
+        lloyd_assigner.mask_operator,
+        image_config,
+    )
 
-    return class_averages, assignments
+    return class_averages, assignments, angles, shifts
