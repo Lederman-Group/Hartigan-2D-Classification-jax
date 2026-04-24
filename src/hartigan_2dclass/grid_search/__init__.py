@@ -4,4 +4,13 @@ from ._hierarchical_angle_search import (
     FourierSpaceHierarchicalAngleSearch as FourierSpaceHierarchicalAngleSearch,
     RealSpaceHierarchicalAngleSearch as RealSpaceHierarchicalAngleSearch,
 )
-from ._utils import vmaped_angle_search as vmaped_angle_search
+from ._hierarchical_se3_search import (
+    RealSpaceHierarchicalSE3Search as RealSpaceHierarchicalSE3Search,
+)
+from ._hierarchical_shift_search import (
+    HierarchicalShiftSearch as HierarchicalShiftSearch,
+)
+from ._utils import (
+    vmaped_angle_search as vmaped_angle_search,
+    vmaped_shift_search as vmaped_shift_search,
+)
