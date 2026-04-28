@@ -5,7 +5,9 @@ from ._hierarchical_angle_search import (
     RealSpaceHierarchicalAngleSearch as RealSpaceHierarchicalAngleSearch,
 )
 from ._hierarchical_se3_search import (
+    AbstractHierarchicalSE3Search as AbstractHierarchicalSE3Search,
     RealSpaceHierarchicalSE3Search as RealSpaceHierarchicalSE3Search,
+    RealSpaceHierarchicaSE3CorrSearch as RealSpaceHierarchicaSE3CorrSearch,
 )
 from ._hierarchical_shift_search import (
     HierarchicalShiftSearch as HierarchicalShiftSearch,

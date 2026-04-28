@@ -1,9 +1,7 @@
-import cryojax.ndimage as cxim
-import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
 from cryojax.simulator import BasicImageConfig
-from jaxtyping import Array, Float, PRNGKeyArray
+from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from hartigan_2dclass.operators import LowpassFilter, RealMask
 
@@ -19,30 +17,35 @@ def initialize_classes(
     image_config: BasicImageConfig,
     *,
     n_images_in_parallel: int = 1,
-) -> Float[Array, "n_clusters y_dim x_dim"]:
+) -> tuple[
+    MRAClassAverage,
+    Float[Array, "n_images n_clusters"],
+    Float[Array, "n_images n_clusters 2"],
+    Int[Array, " n_images"],
+    LowpassFilter,
+]:
     frequency_grid = image_config.get_frequency_grid(physical=True, full=False)
     lp_filter = LowpassFilter(
         frequency_grid,
         frequency_cutoff=1 / 60,  # 60A resolution cutoff
         grid_spacing=image_config.pixel_size,
     )
-    filter_fn = eqx.filter_vmap(
-        lambda x: cxim.irfftn(lp_filter(cxim.rfftn(x))), in_axes=0
-    )
 
-    initial_class_avgs_as_obj = _random_partition_init(
+    initial_class_avgs, angles, shifts, assignments = _random_partition_init(
         key,
         images,
         n_classes,
         kmeans_averaging=class2d_averaging,
         n_images_in_parallel=n_images_in_parallel,
     )
-    initial_class_avgs = eqx.filter_vmap(lambda x: x.get(mask_operator, image_config))(
-        initial_class_avgs_as_obj
-    )
-    initial_class_avgs = filter_fn(initial_class_avgs)
 
-    return initial_class_avgs
+    return (
+        initial_class_avgs,
+        angles,
+        shifts,
+        assignments,
+        lp_filter,
+    )
 
 
 def _random_partition_init(
@@ -52,7 +55,12 @@ def _random_partition_init(
     kmeans_averaging: MRAAveraging,
     *,
     n_images_in_parallel: int = 1,
-) -> MRAClassAverage:
+) -> tuple[
+    MRAClassAverage,
+    Float[Array, "n_images n_clusters"],
+    Float[Array, "n_images n_clusters 2"],
+    Int[Array, " n_images"],
+]:
     key_assign, key_angles = jr.split(key)
 
     # randomly permute np.arange(n_images)
@@ -74,4 +82,4 @@ def _random_partition_init(
         random_assignments,
         n_images_in_parallel=n_images_in_parallel,
     )
-    return class_averages
+    return class_averages, zero_angles, zero_shifts, random_assignments

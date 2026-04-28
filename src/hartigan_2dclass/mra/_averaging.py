@@ -14,18 +14,25 @@ class MRAClassAverage(eqx.Module):
     rhs: Float[Array, "n_clusters y_dim x_dim"]
 
     def get(
-        self, mask_operator: RealMask, image_config: BasicImageConfig
+        self,
+        mask_operator: RealMask,
+        image_config: BasicImageConfig,
+        centers_image: bool = False,
+        filter: cxim.AbstractFourierOperator | None = None,
     ) -> Float[Array, "n_clusters y_dim x_dim"]:
         class_average = jax.lax.cond(
             jnp.isclose(self.lhs, 0.0).all(),
             lambda: jnp.zeros_like(self.rhs),
             lambda: self.rhs / (self.lhs + 1e-6),
         )
-        class_average = _center_image(
-            class_average,
-            image_config.get_coordinate_grid(),
-            image_config.get_frequency_grid(full=True),
-        )
+        if centers_image:
+            class_average = _center_image(
+                class_average,
+                image_config.get_coordinate_grid(physical=False),
+                image_config.get_frequency_grid(full=False, physical=False),
+            )
+        if filter is not None:
+            class_average = cxim.irfftn(filter(cxim.rfftn(class_average)))
         return mask_operator(class_average)
 
 
@@ -53,7 +60,7 @@ class MRAAveraging(eqx.Module):
     def __init__(self, n_clusters: int, image_config: BasicImageConfig):
         self.n_clusters = n_clusters
         self.coordinate_grid = image_config.get_coordinate_grid(physical=False)
-        self.frequency_grid = image_config.get_frequency_grid(full=True, physical=False)
+        self.frequency_grid = image_config.get_frequency_grid(full=False, physical=False)
 
     def __call__(
         self,
@@ -108,7 +115,8 @@ def _adj_rotate_and_translate_image(
     rotation_op = Rotate(angle, coordinate_grid, dtype=image.dtype)
     shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
 
-    transf_image = cxim.ifftn(shift_op.adj_mv(cxim.fftn(image))).real
+    transf_image = cxim.irfftn(shift_op.adj_mv(cxim.rfftn(image)))
+    # transf_image = image
     transf_image = rotation_op.adj_mv(transf_image)
 
     return transf_image
@@ -171,17 +179,12 @@ def _center_image(
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
     frequency_grid: Float[Array, "y_dim x_dim 2"],
 ) -> Float[Array, "y_dim x_dim"]:
-    # Compute the center of mass in real space
-    total_mass = image.sum()
-    x_center = (image * coordinate_grid[..., 0]).sum() / total_mass
-    y_center = (image * coordinate_grid[..., 1]).sum() / total_mass
+    weights = image**2
+    total_weight = weights.sum()
+    safe_weight = jnp.where(total_weight > 1e-8, total_weight, 1.0)
 
-    # Compute the corresponding shift in frequency space
-    shift_x = -x_center
-    shift_y = -y_center
+    x_center = (weights * coordinate_grid[..., 0]).sum() / safe_weight
+    y_center = (weights * coordinate_grid[..., 1]).sum() / safe_weight
 
-    # Apply the shift using a phase shift in frequency space
-    shift_op = PhaseShiftFFT(jnp.array([shift_x, shift_y]), frequency_grid)
-    centered_image = cxim.ifftn(shift_op.mv(cxim.fftn(image))).real
-
-    return centered_image
+    shift_op = PhaseShiftFFT(jnp.array([-x_center, -y_center]), frequency_grid)
+    return cxim.irfftn(shift_op.mv(cxim.rfftn(image)))

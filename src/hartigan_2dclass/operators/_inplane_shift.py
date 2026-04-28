@@ -42,13 +42,13 @@ class PhaseShiftFFT(eqx.Module):
         - `frequency_grid`: The frequency grid in pixels or angstroms.
         """
 
-        if not _is_square_fft_grid(frequency_grid):
-            raise ValueError(
-                "The `frequency_grid` argument to `PhaseShiftFFT` did not have a valid "
-                f"shape {frequency_grid.shape}. `PhaseShiftFFT` only supports square "
-                "images as input; you may have passed a grid that does not correspond "
-                "to a square image."
-            )
+        # if not _is_square_fft_grid(frequency_grid):
+        #     raise ValueError(
+        #         "The `frequency_grid` argument to `PhaseShiftFFT` did not have a valid "
+        #         f"shape {frequency_grid.shape}. `PhaseShiftFFT` only supports square "
+        #         "images as input; you may have passed a grid that does not correspond "
+        #         "to a square image."
+        #     )
         compute_operator = FourierPhaseShifts(offset)
         self.translation_operator = compute_operator(
             jnp.asarray(frequency_grid, dtype=float)
