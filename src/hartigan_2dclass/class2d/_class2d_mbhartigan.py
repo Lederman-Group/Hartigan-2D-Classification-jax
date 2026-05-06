@@ -1,5 +1,6 @@
 import os
 import pathlib
+import shutil
 
 import cryojax.ndimage as cxim
 import equinox as eqx
@@ -74,7 +75,10 @@ class MBHartigan2DClass(eqx.Module):
         )
         # Check if diagnostic output dir exists, if not create it
         if diagnostic_output_dir is not None:
-            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=True)
+            # delete if it exists
+            if pathlib.Path(diagnostic_output_dir).exists():
+                shutil.rmtree(diagnostic_output_dir)
+            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
 
         subset_size = self.n_classes * self.batch_size_per_class
         if subset_size < n_images:
@@ -145,7 +149,7 @@ class MBHartigan2DClass(eqx.Module):
         )
 
         print("Computing final class averages and assignments...")
-        class_averages, assignments, angles, shifts = compute_final_classes(
+        class_averages_fft, assignments, angles, shifts = compute_final_classes(
             relion_dataset=relion_dataset,
             class_averages_as_array=online_solution.class_averages,
             lloyd_assigner=lloyd_assigner,
@@ -169,12 +173,22 @@ class MBHartigan2DClass(eqx.Module):
         #     n_iters=online_solution.n_iters,
         # )
 
+        class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
+
         if diagnostic_output_dir is not None:
             _plot_class_averages(
                 class_averages,
                 assignments,
                 os.path.join(diagnostic_output_dir, "final_class_averages.png"),
                 is_fft=False,
+            )
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, "final_solution.npz"),
+                class_averages=class_averages_fft,
+                assignments=assignments,
+                angles=angles,
+                shifts=shifts,
+                n_iters=online_solution.n_iters,
             )
         return Class2DSolution(
             class_averages=class_averages,
@@ -269,7 +283,7 @@ def _run_2dclass_mbhartigan_kmeans(
             angles=angles,
             shifts=shifts,
             assignments=assignments,
-            centers_rhs=True,
+            centers_rhs=False,
             n_images_in_parallel=n_images_in_parallel,
         )
 
@@ -289,17 +303,6 @@ def _run_2dclass_mbhartigan_kmeans(
         sub_ctfs = ctfs[random_subset_idx]
         sub_assignments = assignments[random_subset_idx]
 
-        angles, shifts = search_angles_and_shifts_all_images(
-            images_fft=images,
-            ctfs=ctfs,
-            class_averages_as_array=class_avgs_as_array,
-            se3_grid_search=se3_grid_search,
-            n_images_in_parallel=n_images_in_parallel,
-            n_classes_in_parallel=n_classes_in_parallel,
-            n_angles_in_parallel=n_angles_in_parallel,
-            n_shifts_in_parallel=n_shifts_in_parallel,
-        )
-
         sub_angles = angles[random_subset_idx]
         sub_shifts = shifts[random_subset_idx]
 
@@ -315,6 +318,17 @@ def _run_2dclass_mbhartigan_kmeans(
         )
 
         assignments = assignments.at[random_subset_idx].set(sub_assignments)
+
+        angles, shifts = search_angles_and_shifts_all_images(
+            images_fft=images,
+            ctfs=ctfs,
+            class_averages_as_array=class_avgs_as_array,
+            se3_grid_search=se3_grid_search,
+            n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
+        )
 
         if diagnostic_output_dir is not None:
             _plot_class_averages(
@@ -355,17 +369,6 @@ def _run_2dclass_mbhartigan_kmeans(
     #         class_avgs, mask_operator, image_config, False, None
     #     )
 
-    #     angles, shifts = search_angles_and_shifts_all_images(
-    #         images_fft=images,
-    #         ctfs=ctfs,
-    #         class_averages_as_array=class_avgs_as_array,
-    #         se3_grid_search=se3_grid_search,
-    #         n_images_in_parallel=n_images_in_parallel,
-    #         n_classes_in_parallel=n_classes_in_parallel,
-    #         n_angles_in_parallel=n_angles_in_parallel,
-    #         n_shifts_in_parallel=n_shifts_in_parallel,
-    #     )
-
     #     assignments = hart_assigner(
     #         images=images,
     #         ctfs=ctfs,
@@ -375,6 +378,17 @@ def _run_2dclass_mbhartigan_kmeans(
     #         curr_assignments=assignments,
     #         n_classes=n_classes,
     #         n_images_in_parallel=n_images_in_parallel,
+    #     )
+
+    #     angles, shifts = search_angles_and_shifts_all_images(
+    #         images_fft=images,
+    #         ctfs=ctfs,
+    #         class_averages_as_array=class_avgs_as_array,
+    #         se3_grid_search=se3_grid_search,
+    #         n_images_in_parallel=n_images_in_parallel,
+    #         n_classes_in_parallel=n_classes_in_parallel,
+    #         n_angles_in_parallel=n_angles_in_parallel,
+    #         n_shifts_in_parallel=n_shifts_in_parallel,
     #     )
 
     #     if diagnostic_output_dir is not None:
@@ -409,6 +423,7 @@ def _run_2dclass_mbhartigan_kmeans(
     class_avgs_as_array = compute_class_averages(
         class_avgs, mask_operator, image_config, True, None
     )
+
     return Class2DSolution(
         class_averages=class_avgs_as_array,
         assignments=assignments,

@@ -165,7 +165,7 @@ def compute_final_classes(
     class2d_averaging: Class2DAveraging,
     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
     mask_operator: FourierMask,
-    ds_box_size: int | None,
+    ds_box_size: int | None = None,
     *,
     n_images_in_parallel: int,
     n_classes_in_parallel: int,
@@ -255,9 +255,8 @@ def compute_final_classes(
         class_averages, mask_operator, image_config, True, None
     )
 
-    class_averages_real = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
     assignments = jnp.asarray(assignments)
     angles = jnp.asarray(angles)
     shifts = jnp.asarray(shifts)
 
-    return class_averages_real, assignments, angles, shifts
+    return class_averages_fft, assignments, angles, shifts

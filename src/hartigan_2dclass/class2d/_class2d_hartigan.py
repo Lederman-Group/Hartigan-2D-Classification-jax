@@ -1,5 +1,6 @@
 import os
 import pathlib
+import shutil
 
 import cryojax.ndimage as cxim
 import jax.numpy as jnp
@@ -20,6 +21,7 @@ from ._common_functions import (
     compute_class_averages,
     compute_ctf,
     compute_final_classes,
+    downsample_images,
     search_angles_and_shifts_all_images,
 )
 from ._diagnostic_utils import _plot_class_averages
@@ -79,6 +81,7 @@ class Hartigan2DClass(Abstract2DClass):
         key: PRNGKeyArray,
         relion_dataset: RelionParticleDataset,
         mask_operator: FourierMask,
+        ds_box_size: int | None = None,
         *,
         n_images_in_parallel: int = 1,
         n_classes_in_parallel: int = 1,
@@ -86,7 +89,6 @@ class Hartigan2DClass(Abstract2DClass):
         n_shifts_in_parallel: int = 1,
         diagnostic_output_dir: str | None = None,
     ) -> Class2DSolution:
-        # Load
         key, key_data = jr.split(key)
         n_images = len(relion_dataset)
 
@@ -97,9 +99,11 @@ class Hartigan2DClass(Abstract2DClass):
             voltage_in_kilovolts=image_config.voltage_in_kilovolts,
             precompute_mode="all",
         )
-        # Check if diagnostic output dir exists, if not create it
         if diagnostic_output_dir is not None:
-            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=True)
+            # delete if it exists
+            if pathlib.Path(diagnostic_output_dir).exists():
+                shutil.rmtree(diagnostic_output_dir)
+            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
 
         subset_size = self.n_classes * self.batch_size_per_class
         if subset_size < n_images:
@@ -116,7 +120,18 @@ class Hartigan2DClass(Abstract2DClass):
 
         # Load image subset to memory
         relion_stack = relion_dataset[images_subset_idx]
-        images_fft = cxim.fftn(relion_stack["images"], axes=(-2, -1))
+
+        if ds_box_size is not None:
+            images, image_config = downsample_images(
+                images=jnp.asarray(relion_stack["images"]),
+                image_config=image_config,
+                target_box_size=ds_box_size,
+                n_images_in_parallel=n_angles_in_parallel,
+            )
+            images_fft = cxim.fftn(images, axes=(-2, -1))
+        else:
+            images_fft = cxim.fftn(relion_stack["images"], axes=(-2, -1))
+
         ctfs = compute_ctf(
             relion_stack["parameters"]["transfer_theory"],
             image_config,
@@ -156,7 +171,7 @@ class Hartigan2DClass(Abstract2DClass):
             diagnostic_output_dir=diagnostic_output_dir,
         )
         print("Computing final class averages and assignments...")
-        class_averages, assignments, angles, shifts = compute_final_classes(
+        class_averages_fft, assignments, angles, shifts = compute_final_classes(
             relion_dataset=relion_dataset,
             class_averages_as_array=online_solution.class_averages,
             lloyd_assigner=lloyd_assigner,
@@ -179,12 +194,22 @@ class Hartigan2DClass(Abstract2DClass):
         #     n_iters=online_solution.n_iters,
         # )
 
+        class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
+
         if diagnostic_output_dir is not None:
             _plot_class_averages(
                 class_averages,
                 assignments,
                 os.path.join(diagnostic_output_dir, "final_class_averages.png"),
                 is_fft=False,
+            )
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, "final_solution.npz"),
+                class_averages=class_averages_fft,
+                assignments=assignments,
+                angles=angles,
+                shifts=shifts,
+                n_iters=online_solution.n_iters,
             )
         return Class2DSolution(
             class_averages=class_averages,
@@ -290,17 +315,6 @@ def _run_2dclass_hartigan_kmeans(
                 os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
             )
 
-        angles, shifts = search_angles_and_shifts_all_images(
-            images_fft=images,
-            ctfs=ctfs,
-            class_averages_as_array=class_avgs_as_array,
-            se3_grid_search=se3_grid_search,
-            n_images_in_parallel=n_images_in_parallel,
-            n_classes_in_parallel=n_classes_in_parallel,
-            n_angles_in_parallel=n_angles_in_parallel,
-            n_shifts_in_parallel=n_shifts_in_parallel,
-        )
-
         assignments = hart_assigner(
             images=images,
             ctfs=ctfs,
@@ -310,6 +324,16 @@ def _run_2dclass_hartigan_kmeans(
             curr_assignments=assignments,
             n_classes=n_classes,
             n_images_in_parallel=n_images_in_parallel,
+        )
+        angles, shifts = search_angles_and_shifts_all_images(
+            images_fft=images,
+            ctfs=ctfs,
+            class_averages_as_array=class_avgs_as_array,
+            se3_grid_search=se3_grid_search,
+            n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
         )
 
         if jnp.all(assignments == old_assignments):
