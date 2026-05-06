@@ -24,4 +24,4 @@ def vmaped_shift_search(
     shift_search: HierarchicalShiftSearch,
 ) -> Float[Array, "2"]:
     """Vectorised shift search over a batch of images against one template."""
-    return shift_search.search(image, template)
+    return shift_search.search(image, template)[0]

@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
 """
-Run 2D classification on a RELION particle dataset using both Lloyd and
-Hartigan k-means algorithms on the same data. Saves class averages, per-image
-assignments, final in-plane angles, and a log file with comparison metrics.
+Run 2D classification on a RELION particle dataset using Lloyd, Hartigan,
+and/or mini-batch Hartigan k-means.  Each algorithm is controlled by a boolean
+flag in the config; results are saved and metrics logged immediately after each
+algorithm finishes.
 
 Output layout::
 
     output_dir/
-    ├── lloyd/
-    │   ├── class_averages.npy    # (n_classes, H, W), real-space
-    │   ├── assignments.npy       # (n_images,), int — cluster index per image
-    │   ├── angles.npy            # (n_images, n_classes), float —
-                                    best angle per image per class
-    │   ├── populations.npy       # (n_classes,), int — particles per class
-    │   └── recon_errors.npy      # (n_images,), float — per-image reconstruction error
-    ├── hartigan/
-    │   ├── class_averages.npy
-    │   ├── assignments.npy
-    │   ├── angles.npy
-    │   ├── populations.npy
-    │   └── recon_errors.npy
-    ├── <config_basename>.yaml    # copy of the input config
-    └── YYYY-MM-DD-HH.log        # run log with all metrics
+    ├── lloyd/                        # present only when runs_lloyd: true
+    │   ├── class_averages.npy        # (n_classes, H, W), real-space
+    │   ├── assignments.npy           # (n_images,), int
+    │   ├── angles.npy                # (n_images, n_classes), float
+    │   ├── shifts.npy                # (n_images, n_classes, 2), float
+    │   ├── populations.npy           # (n_classes,), int
+    │   └── recon_errors.npy          # (n_images,), float
+    ├── hartigan/                     # present only when runs_hartigan: true
+    │   └── ...
+    ├── mb_hartigan/                  # present only when runs_mb_hartigan: true
+    │   └── ...
+    ├── <config_basename>.yaml
+    └── YYYY-MM-DD-HH.log
 """
 
 import argparse
@@ -31,7 +30,6 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Optional
-from typing_extensions import Literal
 
 import cryojax.ndimage as cxim
 import equinox as eqx
@@ -42,9 +40,10 @@ import yaml
 from cryospax import RelionParticleDataset, RelionParticleParameterFile
 from pydantic import BaseModel, Field, PositiveInt
 
-from hartigan_2dclass.class2d import Hartigan2DClass, Lloyd2DClass
-from hartigan_2dclass.grid_search import FourierSpaceHierarchicalAngleSearch
-from hartigan_2dclass.metrics import (
+from ..class2d import Hartigan2DClass, Lloyd2DClass, MBHartigan2DClass
+from ..class2d._base_classes import Class2DSolution
+from ..grid_search import FourierSpaceHierarchicaSE3CorrSearch
+from ..metrics import (
     adjusted_rand_index,
     compute_recon_errors,
     mean_pairwise_ncc,
@@ -52,7 +51,6 @@ from hartigan_2dclass.metrics import (
     normalized_mutual_info,
     population_entropy,
 )
-
 from ..operators import FourierMask
 
 
@@ -61,8 +59,22 @@ from ..operators import FourierMask
 # ---------------------------------------------------------------------------
 
 
+class PoseSearchConfig(BaseModel):
+    """Parameters for the SE3 hierarchical pose search."""
+
+    base_resolution: PositiveInt = Field(
+        1, description="Base resolution for the angle grid."
+    )
+    n_candidates: PositiveInt = Field(
+        6, description="Number of candidate poses kept at each refinement round."
+    )
+    n_rounds: PositiveInt = Field(
+        4, description="Number of hierarchical refinement rounds."
+    )
+
+
 class Class2DConfig(BaseModel, extra="forbid"):
-    """Parameters for running 2D classification with Lloyd and Hartigan."""
+    """Parameters for running 2D classification."""
 
     # --- Data ---
     path_to_dataset: Path = Field(
@@ -73,19 +85,39 @@ class Class2DConfig(BaseModel, extra="forbid"):
         description="Name of the RELION star file inside path_to_dataset.",
     )
 
+    # --- Which algorithms to run ---
+    runs_lloyd: bool = Field(True, description="Run Lloyd 2D classification.")
+    runs_hartigan: bool = Field(True, description="Run Hartigan 2D classification.")
+    runs_mb_hartigan: bool = Field(
+        False, description="Run mini-batch Hartigan 2D classification."
+    )
+
     # --- Classification ---
     n_classes: PositiveInt = Field(10, description="Number of 2D classes.")
     max_iters: PositiveInt = Field(100, description="Maximum number of iterations.")
     batch_size_per_class: PositiveInt = Field(
         100, description="Particles per class used to build the working subset."
     )
-    n_images_in_parallel: PositiveInt = Field(
-        100, description="Number of images processed in parallel by JAX."
-    )
-    init_method: Literal["random partition", "random centers", "kmeans++"] = Field(
-        "random partition", description="Initialization strategy for k-means."
-    )
+
+    # --- Parallelism ---
     rng_seed: int = Field(42, description="Random seed for reproducibility.")
+
+    # --- Parallelism ---
+    n_images_in_parallel: PositiveInt = Field(
+        100, description="Images processed in parallel."
+    )
+    n_classes_in_parallel: PositiveInt = Field(
+        1, description="Classes processed in parallel during pose search."
+    )
+    n_angles_in_parallel: PositiveInt = Field(
+        1, description="Angles processed in parallel during pose search."
+    )
+    n_shifts_in_parallel: PositiveInt = Field(
+        1, description="Shifts processed in parallel during pose search."
+    )
+
+    # --- Pose search ---
+    pose_search: PoseSearchConfig = Field(default_factory=PoseSearchConfig)
 
     # --- Mask ---
     mask_radius: Optional[PositiveInt] = Field(
@@ -106,7 +138,7 @@ class Class2DConfig(BaseModel, extra="forbid"):
 
 
 # ---------------------------------------------------------------------------
-# CTF computation (mirrors the notebook helper)
+# CTF computation
 # ---------------------------------------------------------------------------
 
 
@@ -144,6 +176,62 @@ def _setup_logger(log_path: Path) -> logging.Logger:
     return logger
 
 
+def _log_and_save(
+    solution: Class2DSolution,
+    out_dir: Path,
+    label: str,
+    images_fft,
+    ctfs,
+    mask_operator: FourierMask,
+    image_config,
+    n_images_in_parallel: int,
+    n_classes: int,
+    logger: logging.Logger,
+) -> None:
+    """Compute per-algorithm metrics, log them, and save all arrays."""
+    centroids_np = np.array(solution.class_averages)
+    assignments_np = np.array(solution.assignments)
+    angles_np = np.array(solution.angles)
+    shifts_np = np.array(solution.shifts)
+
+    populations = np.array(jnp.bincount(solution.assignments, minlength=n_classes))
+    logger.info("%s  populations: %s", label, populations.tolist())
+
+    # --- Per-algorithm metrics ---
+    entropy = population_entropy(populations)
+    n_sparse = n_sparse_classes(populations)
+    ncc = mean_pairwise_ncc(centroids_np)
+
+    logger.info("%s  population entropy:       %.6f nats", label, entropy)
+    logger.info("%s  sparse classes (<1%%):    %d / %d", label, n_sparse, n_classes)
+    logger.info("%s  mean pairwise class NCC:  %.6f", label, ncc)
+
+    centroids_fft = cxim.fftn(jnp.array(centroids_np), axes=(-2, -1))
+    recon_errors = np.array(
+        compute_recon_errors(
+            images_fft,
+            ctfs,
+            centroids_fft,
+            solution.assignments,
+            solution.angles,
+            solution.shifts,
+            mask_operator,
+            image_config,
+            n_images_in_parallel,
+        )
+    )
+    logger.info("%s  mean reconstruction error: %.6e", label, recon_errors.mean())
+
+    # --- Save ---
+    np.save(out_dir / "class_averages.npy", centroids_np)
+    np.save(out_dir / "assignments.npy", assignments_np)
+    np.save(out_dir / "angles.npy", angles_np)
+    np.save(out_dir / "shifts.npy", shifts_np)
+    np.save(out_dir / "populations.npy", populations)
+    np.save(out_dir / "recon_errors.npy", recon_errors)
+    logger.info("%s  results written to %s", label, out_dir)
+
+
 # ---------------------------------------------------------------------------
 # Main logic
 # ---------------------------------------------------------------------------
@@ -160,9 +248,13 @@ def add_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def main(args) -> None:
-    # --- Load and validate config ---
     with open(args.config, "r") as f:
         config = Class2DConfig(**yaml.safe_load(f))
+
+    if not (config.runs_lloyd or config.runs_hartigan or config.runs_mb_hartigan):
+        raise ValueError(
+            "At least one of runs_lloyd, runs_hartigan, runs_mb_hartigan must be true."
+        )
 
     output_dir = config.output_dir
     if output_dir.exists() and not config.overwrite:
@@ -170,13 +262,8 @@ def main(args) -> None:
             f"Output directory '{output_dir}' already exists. "
             "Set overwrite: true in the config to allow overwriting."
         )
+    _mkbasedir(output_dir)
 
-    lloyd_dir = output_dir / "lloyd"
-    hartigan_dir = output_dir / "hartigan"
-    for d in (output_dir, lloyd_dir, hartigan_dir):
-        _mkbasedir(d)
-
-    # --- Logging ---
     log_name = datetime.datetime.now().strftime("%Y-%m-%d-%H") + ".log"
     logger = _setup_logger(output_dir / log_name)
 
@@ -198,7 +285,6 @@ def main(args) -> None:
     image_config = parameter_file[0]["image_config"]
 
     coordinate_grid = image_config.get_coordinate_grid(physical=False)
-    frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
 
     mask_radius = config.mask_radius or (coordinate_grid.shape[0] // 2)
     mask_operator = FourierMask(
@@ -214,6 +300,14 @@ def main(args) -> None:
         config.mask_rolloff_width,
     )
 
+    box_size = coordinate_grid.shape[0]
+    shift_search_area = cxim.Rectangular2DCosineMask(
+        coordinate_grid,
+        x_width=box_size // 3,
+        y_width=box_size // 3,
+        rolloff_width=0.1,
+    ).get()
+
     logger.info("Loading images and computing CTFs ...")
     relion_stack = relion_dataset[:]
     images = jnp.asarray(relion_stack["images"])
@@ -226,15 +320,17 @@ def main(args) -> None:
         images.shape[2],
     )
 
-    # Pre-compute Fourier-space images once; reused for reconstruction errors
     images_fft = cxim.fftn(images, axes=(-2, -1))
 
-    # --- Build classifiers ---
+    # --- Build shared objects ---
     key = jr.key(config.rng_seed)
 
-    angle_grid_search = FourierSpaceHierarchicalAngleSearch(
-        frequency_grid=frequency_grid,
-        mask_operator=mask_operator,
+    se3_grid_search = FourierSpaceHierarchicaSE3CorrSearch(
+        image_config=image_config,
+        shift_search_area=shift_search_area,
+        base_res=config.pose_search.base_resolution,
+        n_candidates=config.pose_search.n_candidates,
+        n_rounds=config.pose_search.n_rounds,
     )
 
     fit_kwargs = dict(
@@ -242,137 +338,105 @@ def main(args) -> None:
         ctfs=ctfs,
         mask_operator=mask_operator,
         image_config=image_config,
-        init_method=config.init_method,
         n_images_in_parallel=config.n_images_in_parallel,
+        n_classes_in_parallel=config.n_classes_in_parallel,
+        n_angles_in_parallel=config.n_angles_in_parallel,
+        n_shifts_in_parallel=config.n_shifts_in_parallel,
     )
 
     common_kwargs = dict(
         max_iters=config.max_iters,
         batch_size_per_class=config.batch_size_per_class,
         n_classes=config.n_classes,
-        angle_grid_search=angle_grid_search,
+        se3_grid_search=se3_grid_search,
     )
+
+    metric_kwargs = dict(
+        images_fft=images_fft,
+        ctfs=ctfs,
+        mask_operator=mask_operator,
+        image_config=image_config,
+        n_images_in_parallel=config.n_images_in_parallel,
+        n_classes=config.n_classes,
+        logger=logger,
+    )
+
+    solutions: dict[str, Class2DSolution] = {}
 
     # --- Lloyd ---
-    logger.info(
-        "Running Lloyd 2D classification " "(n_classes=%d, max_iters=%d, init=%s) ...",
-        config.n_classes,
-        config.max_iters,
-        config.init_method,
-    )
-    centroids_lloyd, assignments_lloyd, n_iters_lloyd, angles_lloyd = Lloyd2DClass(
-        **common_kwargs
-    ).fit(key=key, **fit_kwargs)
-    logger.info("Lloyd converged in %d iterations.", n_iters_lloyd)
+    if config.runs_lloyd:
+        lloyd_dir = output_dir / "lloyd"
+        _mkbasedir(lloyd_dir)
+        logger.info(
+            "Running Lloyd 2D classification " "(n_classes=%d, max_iters=%d) ...",
+            config.n_classes,
+            config.max_iters,
+        )
+        solution = Lloyd2DClass(**common_kwargs).fit(
+            key=key,
+            diagnostic_output_dir=str(lloyd_dir / "diagnostic"),
+            **fit_kwargs,
+        )
+        logger.info("Lloyd converged in %d iterations.", int(solution.n_iters))
+        _log_and_save(solution, lloyd_dir, "Lloyd   ", **metric_kwargs)
+        solutions["lloyd"] = solution
 
     # --- Hartigan ---
-    logger.info(
-        "Running Hartigan 2D classification " "(n_classes=%d, max_iters=%d, init=%s) ...",
-        config.n_classes,
-        config.max_iters,
-        config.init_method,
-    )
-    centroids_hartigan, assignments_hartigan, n_iters_hartigan, angles_hartigan = (
-        Hartigan2DClass(**common_kwargs).fit(key=key, **fit_kwargs)
-    )
-    logger.info("Hartigan converged in %d iterations.", n_iters_hartigan)
-
-    # --- Convert to numpy ---
-    assignments_lloyd_np = np.array(assignments_lloyd)
-    assignments_hartigan_np = np.array(assignments_hartigan)
-    centroids_lloyd_np = np.array(centroids_lloyd)
-    centroids_hartigan_np = np.array(centroids_hartigan)
-    angles_lloyd_np = np.array(angles_lloyd)
-    angles_hartigan_np = np.array(angles_hartigan)
-
-    # --- Populations ---
-    populations_lloyd = np.array(
-        jnp.bincount(assignments_lloyd, minlength=config.n_classes)
-    )
-    populations_hartigan = np.array(
-        jnp.bincount(assignments_hartigan, minlength=config.n_classes)
-    )
-    logger.info("Lloyd    populations: %s", populations_lloyd.tolist())
-    logger.info("Hartigan populations: %s", populations_hartigan.tolist())
-
-    # --- Metrics ---
-    logger.info("--- Metrics ---")
-
-    # NMI and ARI (agreement between the two methods)
-    nmi = normalized_mutual_info(assignments_lloyd_np, assignments_hartigan_np)
-    ari = adjusted_rand_index(assignments_lloyd_np, assignments_hartigan_np)
-    logger.info("NMI (Lloyd vs Hartigan): %.6f", nmi)
-    logger.info("ARI (Lloyd vs Hartigan): %.6f", ari)
-
-    # Population entropy (per method)
-    entropy_lloyd = population_entropy(populations_lloyd)
-    entropy_hartigan = population_entropy(populations_hartigan)
-    logger.info("Population entropy — Lloyd:    %.6f nats", entropy_lloyd)
-    logger.info("Population entropy — Hartigan: %.6f nats", entropy_hartigan)
-
-    # Empty / near-empty classes (< 1% of total particles)
-    n_empty_lloyd = n_sparse_classes(populations_lloyd)
-    n_empty_hartigan = n_sparse_classes(populations_hartigan)
-    logger.info(
-        "Classes with < 1%% of particles — Lloyd: %d, Hartigan: %d",
-        n_empty_lloyd,
-        n_empty_hartigan,
-    )
-
-    # Mean pairwise NCC between class averages (per method)
-    ncc_lloyd = mean_pairwise_ncc(centroids_lloyd_np)
-    ncc_hartigan = mean_pairwise_ncc(centroids_hartigan_np)
-    logger.info("Mean pairwise class NCC — Lloyd:    %.6f", ncc_lloyd)
-    logger.info("Mean pairwise class NCC — Hartigan: %.6f", ncc_hartigan)
-
-    # Intra-class reconstruction error (per image, then summarised)
-    logger.info("Computing reconstruction errors ...")
-    centroids_lloyd_fft = cxim.fftn(jnp.array(centroids_lloyd_np), axes=(-2, -1))
-    centroids_hartigan_fft = cxim.fftn(jnp.array(centroids_hartigan_np), axes=(-2, -1))
-
-    recon_errors_lloyd = np.array(
-        compute_recon_errors(
-            images_fft,
-            ctfs,
-            centroids_lloyd_fft,
-            assignments_lloyd,
-            angles_lloyd,
-            mask_operator,
-            frequency_grid,
-            config.n_images_in_parallel,
+    if config.runs_hartigan:
+        hartigan_dir = output_dir / "hartigan"
+        _mkbasedir(hartigan_dir)
+        logger.info(
+            "Running Hartigan 2D classification " "(n_classes=%d, max_iters=%d) ...",
+            config.n_classes,
+            config.max_iters,
         )
-    )
-    recon_errors_hartigan = np.array(
-        compute_recon_errors(
-            images_fft,
-            ctfs,
-            centroids_hartigan_fft,
-            assignments_hartigan,
-            angles_hartigan,
-            mask_operator,
-            frequency_grid,
-            config.n_images_in_parallel,
+        solution = Hartigan2DClass(**common_kwargs).fit(
+            key=key,
+            diagnostic_output_dir=str(hartigan_dir / "diagnostic"),
+            **fit_kwargs,
         )
-    )
-    logger.info("Mean reconstruction error — Lloyd:    %.6e", recon_errors_lloyd.mean())
-    logger.info(
-        "Mean reconstruction error — Hartigan: %.6e", recon_errors_hartigan.mean()
-    )
+        logger.info("Hartigan converged in %d iterations.", int(solution.n_iters))
+        _log_and_save(solution, hartigan_dir, "Hartigan", **metric_kwargs)
+        solutions["hartigan"] = solution
 
-    # --- Save outputs ---
-    np.save(lloyd_dir / "class_averages.npy", centroids_lloyd_np)
-    np.save(lloyd_dir / "assignments.npy", assignments_lloyd_np)
-    np.save(lloyd_dir / "angles.npy", angles_lloyd_np)
-    np.save(lloyd_dir / "populations.npy", populations_lloyd)
-    np.save(lloyd_dir / "recon_errors.npy", recon_errors_lloyd)
-    logger.info("Lloyd results written to %s", lloyd_dir)
+    # --- Mini-batch Hartigan ---
+    if config.runs_mb_hartigan:
+        mb_hartigan_dir = output_dir / "mb_hartigan"
+        _mkbasedir(mb_hartigan_dir)
+        logger.info(
+            "Running mini-batch Hartigan 2D classification "
+            "(n_classes=%d, max_iters=%d) ...",
+            config.n_classes,
+            config.max_iters,
+        )
+        subset_batch_size = (config.batch_size_per_class * config.n_classes) // 20
+        solution = MBHartigan2DClass(
+            subset_batch_size=subset_batch_size, **common_kwargs
+        ).fit(
+            key=key,
+            diagnostic_output_dir=str(mb_hartigan_dir / "diagnostic"),
+            **fit_kwargs,
+            batch_mode="mini-batch",
+        )
+        logger.info(
+            "Mini-batch Hartigan converged in %d iterations.", int(solution.n_iters)
+        )
+        _log_and_save(solution, mb_hartigan_dir, "MBHart  ", **metric_kwargs)
+        solutions["mb_hartigan"] = solution
 
-    np.save(hartigan_dir / "class_averages.npy", centroids_hartigan_np)
-    np.save(hartigan_dir / "assignments.npy", assignments_hartigan_np)
-    np.save(hartigan_dir / "angles.npy", angles_hartigan_np)
-    np.save(hartigan_dir / "populations.npy", populations_hartigan)
-    np.save(hartigan_dir / "recon_errors.npy", recon_errors_hartigan)
-    logger.info("Hartigan results written to %s", hartigan_dir)
+    # --- Cross-algorithm agreement metrics (only when multiple methods ran) ---
+    pairs = [
+        ("lloyd", "hartigan"),
+        ("lloyd", "mb_hartigan"),
+        ("hartigan", "mb_hartigan"),
+    ]
+    for a, b in pairs:
+        if a in solutions and b in solutions:
+            a_np = np.array(solutions[a].assignments)
+            b_np = np.array(solutions[b].assignments)
+            nmi = normalized_mutual_info(a_np, b_np)
+            ari = adjusted_rand_index(a_np, b_np)
+            logger.info("NMI (%s vs %s): %.6f   ARI: %.6f", a, b, nmi, ari)
 
     logger.info("Done.")
 

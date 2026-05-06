@@ -1,0 +1,199 @@
+import abc
+from typing_extensions import override
+
+import cryojax.ndimage as cxim
+import equinox as eqx
+import jax.numpy as jnp
+from cryojax.jax_util import filter_bmap
+from cryojax.simulator import BasicImageConfig
+from jaxtyping import Array, Complex, Float, Inexact, Int
+
+from hartigan_2dclass.operators import RotateFFT
+
+from ._hierarchical_angle_search import (
+    _get_best_neighbors,
+    _grid_s1,
+)
+
+
+class AbstractFourierHierarchicalSE3Search(eqx.Module, strict=True):
+    base_res: eqx.AbstractVar[Int[Array, ""]]
+    base_angles: eqx.AbstractVar[Float[Array, " n_base_angles"]]
+    base_indices = eqx.AbstractVar[Int[Array, " n_base_angles"]]
+    n_candidates: eqx.AbstractVar[int]
+    n_rounds: eqx.AbstractVar[int]
+    image_config: eqx.AbstractVar[BasicImageConfig]
+    shift_search_area: eqx.AbstractVar[Float[Array, " y_dim x_dim"]]
+
+    @abc.abstractmethod
+    def step(
+        self,
+        losses: Float[Array, " n_angles"],
+        curr_ind: Int[Array, " n_angles"],
+        curr_res: Int[Array, ""],
+    ) -> tuple[Int[Array, " n_neighs"], Float[Array, " n_neighs"]]:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def search(
+        self,
+        target_image_fft: Complex[Array, "y_dim x_dim"],
+        ref_image_fft: Complex[Array, "y_dim x_dim"],
+        filter: Inexact[Array, "y_dim x_dim"] | None = None,
+        *,
+        n_angles_in_parallel: int = 1,
+        n_shifts_in_parallel: int = 1,
+    ) -> tuple[Float[Array, ""], Float[Array, " 2"]]:
+        raise NotImplementedError
+
+
+class FourierSpaceHierarchicaSE3CorrSearch(AbstractFourierHierarchicalSE3Search):
+    base_res: Int[Array, ""]
+    base_angles: Float[Array, " n_base_angles"]
+    base_indices: Int[Array, " n_base_angles"]
+    n_candidates: int
+    n_rounds: int
+    image_config: BasicImageConfig
+    shift_search_area: Float[Array, " y_dim x_dim"]
+
+    def __init__(
+        self,
+        image_config: BasicImageConfig,
+        shift_search_area: Float[Array, " y_dim x_dim"],
+        base_res: int = 1,
+        n_candidates: int = 6,
+        n_rounds: int = 5,
+    ):
+        self.n_candidates = n_candidates
+        self.n_rounds = n_rounds
+        self.image_config = image_config
+        self.base_res = jnp.asarray(base_res)
+        self.base_angles = jnp.rad2deg(_grid_s1(resol=base_res))
+        self.base_indices = jnp.arange(len(self.base_angles))
+        self.shift_search_area = shift_search_area
+
+    @override
+    def step(
+        self,
+        losses: Float[Array, " n_angles"],
+        curr_ind: Int[Array, " n_angles"],
+        curr_res: Int[Array, ""],
+    ) -> tuple[
+        Int[Array, " n_neighs"],
+        Float[Array, " n_neighs"],
+    ]:
+        next_ind, next_angles = _get_best_neighbors(
+            losses, curr_ind, n_candidates=self.n_candidates, curr_res=curr_res
+        )
+        return next_ind, next_angles
+
+    @override
+    def search(
+        self,
+        target_image_fft: Complex[Array, "y_dim x_dim"],
+        ref_image_fft: Complex[Array, "y_dim x_dim"],
+        filter: Inexact[Array, "y_dim x_dim"] | None = None,
+        *,
+        n_angles_in_parallel: int = 1,
+        n_shifts_in_parallel: int = 1,
+    ) -> tuple[Float[Array, ""], Float[Array, " 2"]]:
+        _, correlations = _compute_correlation_at_optimal_shift_batch_crosscor(
+            self.base_angles,
+            target_image_fft,
+            ref_image_fft,
+            filter,
+            self.shift_search_area,
+            self.image_config,
+            n_angles_in_parallel,
+        )
+
+        next_ind, next_angles = _get_best_neighbors(
+            correlations,
+            self.base_indices,
+            n_candidates=self.n_candidates,
+            curr_res=self.base_res,
+        )
+        curr_res = self.base_res + 1
+
+        for i in range(self.n_rounds):
+            # jax.debug.print("Number of angles: {n_angles}", n_angles=next_angles.shape)
+            # jax.debug.print("Corr shape: {n_angles}", n_angles=correlations.shape)
+            _, correlations = _compute_correlation_at_optimal_shift_batch_crosscor(
+                next_angles,
+                target_image_fft,
+                ref_image_fft,
+                filter,
+                self.shift_search_area,
+                self.image_config,
+                n_angles_in_parallel,
+            )
+
+            next_ind, next_angles = self.step(correlations, next_ind, curr_res)
+            curr_res += 1
+
+        shifts, correlations = _compute_correlation_at_optimal_shift_batch_crosscor(
+            next_angles,
+            target_image_fft,
+            ref_image_fft,
+            filter,
+            self.shift_search_area,
+            self.image_config,
+            n_angles_in_parallel,
+        )
+        best_angle = next_angles[correlations.argmax()]
+        best_shift = shifts[correlations.argmax()]
+        return best_angle, best_shift
+
+
+@eqx.filter_vmap(in_axes=(0, None, None, None, None, None))
+def _compute_correlation_at_optimal_shift_crosscor(
+    angle: Float[Array, ""],
+    target_image_fft: Complex[Array, "y_dim x_dim"],
+    ref_image_fft: Complex[Array, "y_dim x_dim"],
+    filter: Inexact[Array, "y_dim x_dim"] | None,
+    shift_search_area: Float[Array, " y_dim x_dim"],
+    image_config: BasicImageConfig,
+) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
+    frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+    coordinate_grid = image_config.get_coordinate_grid(physical=False)
+
+    rotated_ref_fft = RotateFFT(angle, frequency_grid, ref_image_fft.dtype).mv(
+        ref_image_fft
+    )
+
+    if filter is not None:
+        rotated_ref_fft = rotated_ref_fft * filter
+
+    cross_corr_image = jnp.abs(cxim.ifftn(target_image_fft * rotated_ref_fft.conj()))
+
+    mult_factor = target_image_fft.shape[0]
+    cross_corr_image *= mult_factor**2 / (
+        jnp.linalg.norm(target_image_fft) * jnp.linalg.norm(rotated_ref_fft) + 1e-8
+    )
+
+    cross_corr_image = jnp.where(shift_search_area > 1e-3, cross_corr_image, -jnp.inf)
+
+    max_idx_raveled = jnp.argmax(cross_corr_image)
+    max_idx = jnp.unravel_index(max_idx_raveled, cross_corr_image.shape)
+    optimal_shift = coordinate_grid[max_idx]
+
+    return optimal_shift, cross_corr_image[max_idx]
+
+
+@eqx.filter_jit
+def _compute_correlation_at_optimal_shift_batch_crosscor(
+    angles: Float[Array, " n_angles"],
+    target_image: Float[Array, "y_dim x_dim"],
+    ref_image: Float[Array, "y_dim x_dim"],
+    filter: Inexact[Array, "y_dim x_dim"] | None,
+    shift_search_area: Float[Array, " y_dim x_dim"],
+    image_config: BasicImageConfig,
+    n_angles_in_parallel: int,
+) -> tuple[Float[Array, " n_angles 2"], Float[Array, " n_angles"]]:
+    return filter_bmap(
+        lambda x: _compute_correlation_at_optimal_shift_crosscor(
+            x, target_image, ref_image, filter, shift_search_area, image_config
+        ),
+        angles,
+        batch_size=n_angles_in_parallel,
+    )

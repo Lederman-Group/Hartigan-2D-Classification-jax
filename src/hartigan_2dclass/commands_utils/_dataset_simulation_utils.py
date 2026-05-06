@@ -38,8 +38,8 @@ def make_relion_parameter_file(
         the generated particle parameters.
     """
     logging.info("Generating Starfile...")
-    key, *subkeys = jax.random.split(key, config["number_of_images"] + 1)
-    particle_parameters = _make_particle_parameters(jnp.array(subkeys), config)
+    param_keys = jax.random.split(key, config["number_of_images"])
+    particle_parameters = _make_particle_parameters(jnp.array(param_keys), config)
 
     logging.info("Starfile generated. Saved to {}".format(config["path_to_starfile"]))
 
@@ -185,19 +185,29 @@ def _make_particle_parameters(key: PRNGKeyArray, config: dict) -> ParticleParame
     key, subkey = jax.random.split(key)  # do this everytime you use a key!!
 
     # ... now in-plane translation
-    offset_x_in_angstroms = jax.random.uniform(
-        subkey,
-        (1,),
-        minval=config["offset_x_in_angstroms"][0],
-        maxval=config["offset_x_in_angstroms"][1],
+    offset_x_in_angstroms = (
+        jax.random.uniform(
+            subkey,
+            (1,),
+            minval=config["offset_x_box_fraction"][0],
+            maxval=config["offset_x_box_fraction"][1],
+        )
+        * image_config.shape[0]
+        / 2.0
+        * image_config.pixel_size
     )
     key, subkey = jax.random.split(key)
 
-    offset_y_in_angstroms = jax.random.uniform(
-        subkey,
-        (1,),
-        minval=config["offset_y_in_angstroms"][0],
-        maxval=config["offset_y_in_angstroms"][1],
+    offset_y_in_angstroms = (
+        jax.random.uniform(
+            subkey,
+            (1,),
+            minval=config["offset_y_box_fraction"][0],
+            maxval=config["offset_y_box_fraction"][1],
+        )
+        * image_config.shape[1]
+        / 2.0
+        * image_config.pixel_size
     )
     key, subkey = jax.random.split(key)
 

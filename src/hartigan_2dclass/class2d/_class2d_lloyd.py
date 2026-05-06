@@ -1,225 +1,305 @@
-from typing import Literal
+import os
+import pathlib
 
 import cryojax.ndimage as cxim
+import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-from cryojax.jax_util import filter_bmap
+import numpy as np
 from cryojax.simulator import BasicImageConfig
-from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
+from cryospax import RelionParticleDataset
+from jaxtyping import Array, Complex, Float, PRNGKeyArray
 from tqdm import tqdm
 
-from hartigan_2dclass.grid_search import (
-    FourierSpaceHierarchicalAngleSearch,
-)
+from hartigan_2dclass.grid_search import FourierSpaceHierarchicaSE3CorrSearch
 from hartigan_2dclass.operators import FourierMask
 
-from ._assignment import LloydClusterAssigner
+from ._assignments import LloydClassAssignment
 from ._averaging import Class2DAveraging
-from ._base_classes import Abstract2DClass
-from ._grid_search_utils import vmaped_angle_search_with_ctf
+from ._base_classes import Class2DSolution
+from ._common_functions import (
+    compute_class_averages,
+    compute_ctf,
+    compute_final_classes,
+    search_angles_and_shifts_all_images,
+)
+from ._diagnostic_utils import _plot_class_averages
 from ._init_strategies import initialize_classes
 
 
-class Lloyd2DClass(Abstract2DClass):
+class Lloyd2DClass(eqx.Module):
     max_iters: int
     batch_size_per_class: int
     n_classes: int
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch
+    se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch
 
     def __init__(
         self,
         max_iters: int,
         batch_size_per_class: int,
         n_classes: int,
-        angle_grid_search: FourierSpaceHierarchicalAngleSearch,
+        se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
     ):
         self.max_iters = max_iters
         self.batch_size_per_class = batch_size_per_class
         self.n_classes = n_classes
-        self.angle_grid_search = angle_grid_search
+        self.se3_grid_search = se3_grid_search
 
     def fit(
         self,
         key: PRNGKeyArray,
-        images: Float[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
+        relion_dataset: RelionParticleDataset,
         mask_operator: FourierMask,
-        image_config: BasicImageConfig,
-        init_method: Literal["kmeans++", "random centers", "random partition"],
         *,
         n_images_in_parallel: int = 1,
-    ):
-        images = cxim.fftn(images, axes=(-2, -1))
-        key_data, key_init = jr.split(key)
-        frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+        n_classes_in_parallel: int = 1,
+        n_angles_in_parallel: int = 1,
+        n_shifts_in_parallel: int = 1,
+        diagnostic_output_dir: str | None = None,
+    ) -> Class2DSolution:
+        key, key_data = jr.split(key)
+        n_images = len(relion_dataset)
+
+        image_config = relion_dataset.parameter_file[0]["image_config"]
+        image_config = BasicImageConfig(
+            shape=image_config.shape,
+            pixel_size=image_config.pixel_size,
+            voltage_in_kilovolts=image_config.voltage_in_kilovolts,
+            precompute_mode="all",
+        )
+        # Check if diagnostic output dir exists, if not create it
+        if diagnostic_output_dir is not None:
+            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=True)
 
         subset_size = self.n_classes * self.batch_size_per_class
-        if subset_size < images.shape[0]:
-            images_subset_idx = jr.choice(
-                key_data,
-                images.shape[0],
-                (subset_size,),
-                replace=False,
+        if subset_size < n_images:
+            images_subset_idx = np.asarray(
+                jr.choice(
+                    key_data,
+                    n_images,
+                    (subset_size,),
+                    replace=False,
+                )
             )
-            images_subset = images[images_subset_idx]
-            ctfs_subset = ctfs[images_subset_idx]
         else:
-            images_subset = images
-            ctfs_subset = ctfs
+            images_subset_idx = np.arange(n_images)
 
-        lloyd_assigner = LloydClusterAssigner(
-            frequency_grid=frequency_grid,
+        # Load image subset to memory
+        relion_stack = relion_dataset[images_subset_idx]
+        images_fft = cxim.fftn(relion_stack["images"], axes=(-2, -1))
+        ctfs = compute_ctf(
+            relion_stack["parameters"]["transfer_theory"],
+            image_config,
+            n_images_in_parallel=n_images_in_parallel,
+        )
+
+        # initialize classes
+        lloyd_assigner = LloydClassAssignment(
+            image_config=image_config,
             mask_operator=mask_operator,
         )
         class2d_averaging = Class2DAveraging(
             n_classes=self.n_classes,
-            frequency_grid=frequency_grid,
-        )
-
-        print("Initializing class averages...")
-        initial_class_avgs = initialize_classes(
-            init_method=init_method,
-            key=key_init,
-            images=images_subset,
-            ctfs=ctfs_subset,
-            n_classes=self.n_classes,
-            angle_grid_search=self.angle_grid_search,
-            mask_operator=mask_operator,
-            class2d_averaging=class2d_averaging,
-            lloyd_assigner=lloyd_assigner,
             image_config=image_config,
-            n_images_in_parallel=n_images_in_parallel,
         )
-
-        print("Estimating angles for initial classes")
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search_with_ctf(
-                x[0], x[1], initial_class_avgs, self.angle_grid_search
-            ),
-            xs=(images_subset, ctfs_subset),
-            batch_size=n_images_in_parallel,
-        )
-        # n_classes = initial_class_avgs.shape[0]
-        # angles = jnp.zeros((images_subset.shape[0], n_classes))
 
         print("Running Lloyd's algorithm for 2D classification...")
-        class_averages, _, n_iters = _run_2dclass_lloyd_kmeans(
-            images_subset,
-            ctfs_subset,
-            angles,
-            initial_class_avgs,
+        online_solution = _run_2dclass_lloyd_kmeans(
+            key,
+            images_fft,
+            ctfs,
+            self.n_classes,
             lloyd_assigner,
             class2d_averaging,
-            angle_grid_search=self.angle_grid_search,
+            se3_grid_search=self.se3_grid_search,
+            mask_operator=mask_operator,
+            image_config=image_config,
             max_iters=self.max_iters,
             n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
+            diagnostic_output_dir=diagnostic_output_dir,
         )
 
         print("Computing final class averages and assignments...")
-        class_averages, assignments, angles = _compute_final_classes(
-            images,
-            ctfs,
-            class_averages,
-            lloyd_assigner,
-            class2d_averaging,
-            angle_grid_search=self.angle_grid_search,
+        class_averages, assignments, angles, shifts = compute_final_classes(
+            relion_dataset=relion_dataset,
+            class_averages_as_array=online_solution.class_averages,
+            lloyd_assigner=lloyd_assigner,
+            class2d_averaging=class2d_averaging,
+            se3_grid_search=self.se3_grid_search,
+            mask_operator=mask_operator,
             n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
         )
 
-        class_averages = cxim.ifftn(class_averages, axes=(-2, -1)).real
+        # return Class2DSolution(
+        #     class_averages=class_averages,
+        #     assignments=online_solution.assignments,
+        #     angles=online_solution.angles,
+        #     shifts=online_solution.shifts,
+        #     n_iters=online_solution.n_iters,
+        # )
 
-        return class_averages, assignments, n_iters, angles
+        if diagnostic_output_dir is not None:
+            _plot_class_averages(
+                class_averages,
+                assignments,
+                os.path.join(diagnostic_output_dir, "final_class_averages.png"),
+                is_fft=False,
+            )
+        return Class2DSolution(
+            class_averages=class_averages,
+            assignments=assignments,
+            angles=angles,
+            shifts=shifts,
+            n_iters=online_solution.n_iters,
+        )
 
 
 def _run_2dclass_lloyd_kmeans(
+    key: PRNGKeyArray,
     images: Complex[Array, "n_images y_dim x_dim"],
     ctfs: Float[Array, "n_images y_dim x_dim"],
-    angles: Float[Array, "n_images n_classes"],
-    initial_class_avgs: Complex[Array, "n_classes y_dim x_dim"],
-    lloyd_assigner: LloydClusterAssigner,
+    n_classes: int,
+    lloyd_assigner: LloydClassAssignment,
     class2d_averaging: Class2DAveraging,
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
+    se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
+    mask_operator: FourierMask,
+    image_config: BasicImageConfig,
+    *,
     max_iters: int,
     n_images_in_parallel: int,
-) -> tuple[Float[Array, "n_classes y_dim x_dim"], Int[Array, " n_images"], int]:
-    class_avgs_as_array = initial_class_avgs.copy()
-    # class_avgs = lloyd_assigner.mask_operator(class_avgs)
+    n_classes_in_parallel: int,
+    n_angles_in_parallel: int,
+    n_shifts_in_parallel: int,
+    diagnostic_output_dir: str | None,
+) -> Class2DSolution:
+    key_init, key_temp = jr.split(key)
+    print("Initializing class averages...")
+    initial_class_avgs, _, _, assignments, lp_filter = initialize_classes(
+        key=key_init,
+        images_fft=images,
+        ctfs=ctfs,
+        n_classes=n_classes,
+        mask_operator=mask_operator,
+        class2d_averaging=class2d_averaging,
+        image_config=image_config,
+        n_images_in_parallel=n_images_in_parallel,
+    )
+
+    print("Estimating angles for initial classes")
+    class_avgs_as_array = compute_class_averages(
+        initial_class_avgs, mask_operator, image_config, True, lp_filter
+    )
+
+    if diagnostic_output_dir is not None:
+        _plot_class_averages(
+            class_avgs_as_array,
+            assignments,
+            os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+        )
+
+    angles, shifts = search_angles_and_shifts_all_images(
+        images,
+        ctfs=ctfs,
+        class_averages_as_array=class_avgs_as_array,
+        se3_grid_search=se3_grid_search,
+        n_images_in_parallel=n_images_in_parallel,
+        n_classes_in_parallel=n_classes_in_parallel,
+        n_angles_in_parallel=n_angles_in_parallel,
+        n_shifts_in_parallel=n_shifts_in_parallel,
+    )
 
     assignments = lloyd_assigner(
-        images,
-        ctfs,
-        angles,
-        class_avgs_as_array,
+        images=images,
+        ctfs=ctfs,
+        angles=angles,
+        shifts=shifts,
+        class_averages_as_array=class_avgs_as_array,
+        key=key_temp,
+        uncertainty=10.0,
         n_images_in_parallel=n_images_in_parallel,
+        n_classes_in_parallel=n_classes_in_parallel,
     )
     old_assignments = assignments.copy()
     n_iters = 0
 
-    for _ in tqdm(range(max_iters)):
+    for i in tqdm(range(max_iters)):
         n_iters += 1
-        class_avgs_as_array = class2d_averaging(
-            images,
-            ctfs,
-            angles,
-            assignments,
+        class_avgs = class2d_averaging(
+            images_fft=images,
+            ctfs=ctfs,
+            angles=angles,
+            shifts=shifts,
+            assignments=assignments,
             n_images_in_parallel=n_images_in_parallel,
-        ).get(lloyd_assigner.mask_operator)
+        )
 
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search_with_ctf(
-                x[0], x[1], class_avgs_as_array, angle_grid_search
-            ),
-            xs=(images, ctfs),
-            batch_size=n_images_in_parallel,
+        class_avgs_as_array = compute_class_averages(
+            class_avgs, mask_operator, image_config, True, None
+        )
+
+        angles, shifts = search_angles_and_shifts_all_images(
+            images,
+            ctfs=ctfs,
+            class_averages_as_array=class_avgs_as_array,
+            se3_grid_search=se3_grid_search,
+            n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
+            n_angles_in_parallel=n_angles_in_parallel,
+            n_shifts_in_parallel=n_shifts_in_parallel,
         )
 
         assignments = lloyd_assigner(
-            images,
-            ctfs,
-            angles,
-            class_avgs_as_array,
+            images=images,
+            ctfs=ctfs,
+            angles=angles,
+            shifts=shifts,
+            class_averages_as_array=class_avgs_as_array,
+            key=None,
+            uncertainty=0.0,
             n_images_in_parallel=n_images_in_parallel,
+            n_classes_in_parallel=n_classes_in_parallel,
         )
+        if diagnostic_output_dir is not None:
+            _plot_class_averages(
+                class_avgs_as_array,
+                assignments,
+                os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
+            )
+            # save all quantities
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, f"mb_stage_it_{i}_quantities.npz"),
+                class_averages=class_avgs_as_array,
+                assignments=assignments,
+                angles=angles,
+                shifts=shifts,
+            )
 
         if jnp.all(assignments == old_assignments):
             break
         old_assignments = assignments.copy()
-    return class_avgs_as_array, assignments, n_iters
 
-
-def _compute_final_classes(
-    images: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    class_averages_as_array: Complex[Array, "n_classes y_dim x_dim"],
-    lloyd_assigner: LloydClusterAssigner,
-    class2d_averaging: Class2DAveraging,
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
-    n_images_in_parallel: int,
-):
-    angles = filter_bmap(
-        lambda x: vmaped_angle_search_with_ctf(
-            x[0], x[1], class_averages_as_array, angle_grid_search
-        ),
-        xs=(images, ctfs),
-        batch_size=n_images_in_parallel,
-    )
-    # n_classes = class_averages_as_array.shape[0]
-    # angles = jnp.zeros((images.shape[0], n_classes))
-
-    assignments = lloyd_assigner(
-        images,
-        ctfs,
-        angles,
-        class_averages_as_array,
+    class_avgs = class2d_averaging(
+        images_fft=images,
+        ctfs=ctfs,
+        angles=angles,
+        shifts=shifts,
+        assignments=assignments,
         n_images_in_parallel=n_images_in_parallel,
     )
 
-    class_averages = class2d_averaging(
-        images,
-        ctfs,
-        angles,
-        assignments,
-        n_images_in_parallel=n_images_in_parallel,
-    ).get(lloyd_assigner.mask_operator)
-
-    return class_averages, assignments, angles
+    class_avgs_as_array = compute_class_averages(
+        class_avgs, mask_operator, image_config, True, None
+    )
+    return Class2DSolution(
+        class_averages=class_avgs_as_array,
+        assignments=assignments,
+        angles=angles,
+        shifts=shifts,
+        n_iters=jnp.asarray(n_iters),
+    )

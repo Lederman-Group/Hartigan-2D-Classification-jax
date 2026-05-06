@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
 from jaxtyping import Array, Float, Int
 
-from hartigan_2dclass.operators import RealMask, Rotate
+from hartigan_2dclass.operators import Rotate
 
 from ._hierarchical_angle_search import (
     _get_best_neighbors,
@@ -23,7 +23,7 @@ class AbstractHierarchicalSE3Search(eqx.Module, strict=True):
     n_candidates: eqx.AbstractVar[int]
     n_rounds: eqx.AbstractVar[int]
     coordinate_grid: eqx.AbstractVar[Float[Array, " y_dim x_dim 2"]]
-    mask_operator: eqx.AbstractVar[RealMask]
+    shift_search_area: eqx.AbstractVar[Float[Array, " y_dim x_dim"]]
 
     @abc.abstractmethod
     def step(
@@ -53,7 +53,7 @@ class RealSpaceHierarchicalSE3Search(AbstractHierarchicalSE3Search):
     n_candidates: int
     n_rounds: int
     coordinate_grid: Float[Array, " y_dim x_dim 2"]
-    mask_operator: RealMask
+    shift_search_area: Float[Array, " y_dim x_dim"]
 
     # class specific variables
     shift_search: HierarchicalShiftSearch
@@ -62,7 +62,7 @@ class RealSpaceHierarchicalSE3Search(AbstractHierarchicalSE3Search):
         self,
         coordinate_grid: Float[Array, " y_dim x_dim 2"],
         shift_search: HierarchicalShiftSearch,
-        mask_operator: RealMask,
+        shift_search_area: Float[Array, " y_dim x_dim"],
         base_res: int = 1,
         n_candidates: int = 6,
         n_rounds: int = 5,
@@ -74,7 +74,7 @@ class RealSpaceHierarchicalSE3Search(AbstractHierarchicalSE3Search):
         self.base_angles = jnp.rad2deg(_grid_s1(resol=base_res))
         self.base_indices = jnp.arange(len(self.base_angles))
         self.shift_search = shift_search
-        self.mask_operator = mask_operator
+        self.shift_search_area = shift_search_area
 
     @override
     def step(
@@ -154,12 +154,12 @@ class RealSpaceHierarchicaSE3CorrSearch(AbstractHierarchicalSE3Search):
     n_candidates: int
     n_rounds: int
     coordinate_grid: Float[Array, " y_dim x_dim 2"]
-    mask_operator: RealMask
+    shift_search_area: Float[Array, " y_dim x_dim"]
 
     def __init__(
         self,
         coordinate_grid: Float[Array, " y_dim x_dim 2"],
-        mask_operator: RealMask,
+        shift_search_area: Float[Array, " y_dim x_dim"],
         base_res: int = 1,
         n_candidates: int = 6,
         n_rounds: int = 5,
@@ -170,7 +170,7 @@ class RealSpaceHierarchicaSE3CorrSearch(AbstractHierarchicalSE3Search):
         self.base_res = jnp.asarray(base_res)
         self.base_angles = jnp.rad2deg(_grid_s1(resol=base_res))
         self.base_indices = jnp.arange(len(self.base_angles))
-        self.mask_operator = mask_operator
+        self.shift_search_area = shift_search_area
 
     @override
     def step(
@@ -200,7 +200,7 @@ class RealSpaceHierarchicaSE3CorrSearch(AbstractHierarchicalSE3Search):
             self.base_angles,
             target_image,
             ref_image,
-            self.mask_operator,
+            self.shift_search_area,
             self.coordinate_grid,
             n_angles_in_parallel,
         )
@@ -220,7 +220,7 @@ class RealSpaceHierarchicaSE3CorrSearch(AbstractHierarchicalSE3Search):
                 next_angles,
                 target_image,
                 ref_image,
-                self.mask_operator,
+                self.shift_search_area,
                 self.coordinate_grid,
                 n_angles_in_parallel,
             )
@@ -232,7 +232,7 @@ class RealSpaceHierarchicaSE3CorrSearch(AbstractHierarchicalSE3Search):
             next_angles,
             target_image,
             ref_image,
-            self.mask_operator,
+            self.shift_search_area,
             self.coordinate_grid,
             n_angles_in_parallel,
         )
@@ -246,7 +246,7 @@ def _compute_correlation_at_optimal_shift_crosscor(
     angle: Float[Array, ""],
     target_image: Float[Array, "y_dim x_dim"],
     ref_image: Float[Array, "y_dim x_dim"],
-    mask_operator: RealMask,
+    shift_search_area: Float[Array, " y_dim x_dim"],
     coordinate_grid: Float[Array, " y_dim x_dim 2"],
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
     rotated_ref = Rotate(angle, coordinate_grid, ref_image.dtype).mv(ref_image)
@@ -260,7 +260,7 @@ def _compute_correlation_at_optimal_shift_crosscor(
     )
     # cross_corr_image = mask_operator.array * (cross_corr_image + mask_operator.array)
 
-    cross_corr_image = jnp.where(mask_operator.array > 1e-3, cross_corr_image, -jnp.inf)
+    cross_corr_image = jnp.where(shift_search_area > 1e-3, cross_corr_image, -jnp.inf)
 
     max_idx_raveled = jnp.argmax(cross_corr_image)
     max_idx = jnp.unravel_index(max_idx_raveled, cross_corr_image.shape)
@@ -281,13 +281,13 @@ def _compute_correlation_at_optimal_shift_batch_crosscor(
     angles: Float[Array, " n_angles"],
     target_image: Float[Array, "y_dim x_dim"],
     ref_image: Float[Array, "y_dim x_dim"],
-    mask_operator: RealMask,
+    shift_search_area: Float[Array, " y_dim x_dim"],
     coordinate_grid: Float[Array, " y_dim x_dim 2"],
     n_angles_in_parallel: int,
 ) -> tuple[Float[Array, " n_angles 2"], Float[Array, " n_angles"]]:
     return filter_bmap(
         lambda x: _compute_correlation_at_optimal_shift_crosscor(
-            x, target_image, ref_image, mask_operator, coordinate_grid
+            x, target_image, ref_image, shift_search_area, coordinate_grid
         ),
         angles,
         batch_size=n_angles_in_parallel,

@@ -302,7 +302,7 @@ def _compute_hartigan_score_per_centroid(
     image_config: BasicImageConfig,
     mask_operator: RealMask,
     filter,
-):
+) -> Float[Array, ""]:
     return jax.lax.cond(
         jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
         lambda _: -jnp.inf,
