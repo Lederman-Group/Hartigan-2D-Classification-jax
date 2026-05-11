@@ -99,6 +99,7 @@ class Hartigan2DClass(Abstract2DClass):
             voltage_in_kilovolts=image_config.voltage_in_kilovolts,
             precompute_mode="all",
         )
+        # Check if diagnostic output dir exists, if not create it
         if diagnostic_output_dir is not None:
             # delete if it exists
             if pathlib.Path(diagnostic_output_dir).exists():
@@ -178,6 +179,7 @@ class Hartigan2DClass(Abstract2DClass):
             class2d_averaging=class2d_averaging,
             se3_grid_search=self.se3_grid_search,
             mask_operator=mask_operator,
+            ds_box_size=ds_box_size,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
             n_angles_in_parallel=n_angles_in_parallel,
@@ -296,13 +298,14 @@ def _run_2dclass_hartigan_kmeans(
 
     for i in tqdm(range(max_iters)):
         n_iters += 1
-        class_avgs = class2d_averaging(
+        class_avgs, shifts = class2d_averaging(
             images_fft=images,
             ctfs=ctfs,
             angles=angles,
             shifts=shifts,
             assignments=assignments,
             n_images_in_parallel=n_images_in_parallel,
+            centers_rhs=True,
         )
 
         class_avgs_as_array = compute_class_averages(
@@ -343,17 +346,18 @@ def _run_2dclass_hartigan_kmeans(
         old_old_assignments = old_assignments.copy()
         old_assignments = assignments.copy()
 
-    class_avgs = class2d_averaging(
+    class_avgs, shifts = class2d_averaging(
         images_fft=images,
         ctfs=ctfs,
         angles=angles,
         shifts=shifts,
         assignments=assignments,
         n_images_in_parallel=n_images_in_parallel,
+        centers_rhs=True,
     )
 
     class_avgs_as_array = compute_class_averages(
-        class_avgs, mask_operator, image_config, True, None
+        class_avgs, mask_operator, image_config, False, None
     )
     return Class2DSolution(
         class_averages=class_avgs_as_array,

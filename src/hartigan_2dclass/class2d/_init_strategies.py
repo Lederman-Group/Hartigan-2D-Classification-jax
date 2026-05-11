@@ -73,12 +73,13 @@ def _random_partition_init(
     zero_angles = jnp.zeros((images_fft.shape[0], n_classes), dtype=float)
     zero_shifts = jnp.zeros((images_fft.shape[0], n_classes, 2), dtype=float)
 
-    class_averages = class2d_averaging(
+    class_averages, _ = class2d_averaging(
         images_fft,
         ctfs,
         zero_angles,
         zero_shifts,
         random_assignments,
         n_images_in_parallel=n_images_in_parallel,
+        centers_rhs=False,
     )
     return class_averages, zero_angles, zero_shifts, random_assignments

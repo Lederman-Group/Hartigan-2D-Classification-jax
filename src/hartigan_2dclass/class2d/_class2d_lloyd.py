@@ -266,7 +266,7 @@ def _run_2dclass_lloyd_kmeans(
             shifts=shifts,
             assignments=assignments,
             n_images_in_parallel=n_images_in_parallel,
-        )
+        )[0]
 
         class_avgs_as_array = compute_class_averages(
             class_avgs, mask_operator, image_config, True, None
@@ -313,13 +313,14 @@ def _run_2dclass_lloyd_kmeans(
             break
         old_assignments = assignments.copy()
 
-    class_avgs = class2d_averaging(
+    class_avgs, shifts = class2d_averaging(
         images_fft=images,
         ctfs=ctfs,
         angles=angles,
         shifts=shifts,
         assignments=assignments,
         n_images_in_parallel=n_images_in_parallel,
+        centers_rhs=True,
     )
 
     class_avgs_as_array = compute_class_averages(

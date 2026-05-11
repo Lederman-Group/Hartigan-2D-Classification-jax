@@ -93,14 +93,22 @@ def _compute_hartigan_score(
     rotation_op = RotateFFT(angle, frequency_grid, dtype=image.dtype)
 
     class_average_as_array = class_average.get(
-        mask_operator, image_config=image_config, centers_image=False, filter=None
+        image_config=image_config,
+        mask_operator=mask_operator,
+        centers_image=False,
+        filter=None,
     )
 
     pert_class_average = Class2DAverage(
         lhs=class_average.lhs + sign * adj_ctf2,
         rhs=class_average.rhs
         + sign * _apply_adj_mv_rotation_and_shift(ctf * image, rotation_op, shift_op),
-    ).get(mask_operator, image_config=image_config, centers_image=False, filter=None)
+    ).get(
+        image_config=image_config,
+        mask_operator=mask_operator,
+        centers_image=False,
+        filter=None,
+    )
 
     perturbation_norm = jnp.sum(
         jnp.abs(
@@ -167,8 +175,8 @@ def _compute_hartigan_score_per_centroid(
 def _compute_hartigan_score_per_image(
     image: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
-    angles_per_class: Float[Array, " n_classes"],
-    shifts_per_class: Float[Array, "n_classes 2"],
+    angles: Float[Array, "n_images n_classes"],
+    shifts: Float[Array, "n_images n_classes 2"],
     class_averages: Class2DAverage,
     cluster_population: Int[Array, " n_classes"],
     n_classes: int,
@@ -191,8 +199,8 @@ def _compute_hartigan_score_per_image(
             mask_operator,
         ),
         xs=(
-            angles_per_class,
-            shifts_per_class,
+            angles,
+            shifts,
             class_averages,
             jnp.arange(n_classes),
             cluster_population,

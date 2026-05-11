@@ -112,7 +112,6 @@ class MBHartigan2DClass(eqx.Module):
             image_config,
             n_images_in_parallel=n_images_in_parallel,
         )
-        print(ctfs.shape)
 
         lloyd_assigner = LloydClassAssignment(
             image_config=image_config,
@@ -277,13 +276,13 @@ def _run_2dclass_mbhartigan_kmeans(
 
     for i in tqdm(range(max_iters)):
         n_iters += 1
-        class_avgs = class2d_averaging(
+        class_avgs, shifts = class2d_averaging(
             images_fft=images,
             ctfs=ctfs,
             angles=angles,
             shifts=shifts,
             assignments=assignments,
-            centers_rhs=False,
+            centers_rhs=True,
             n_images_in_parallel=n_images_in_parallel,
         )
 
@@ -316,7 +315,6 @@ def _run_2dclass_mbhartigan_kmeans(
             n_classes=n_classes,
             n_images_in_parallel=n_images_in_parallel,
         )
-
         assignments = assignments.at[random_subset_idx].set(sub_assignments)
 
         angles, shifts = search_angles_and_shifts_all_images(
@@ -410,18 +408,18 @@ def _run_2dclass_mbhartigan_kmeans(
     #             shifts=shifts,
     #         )
 
-    class_avgs = class2d_averaging(
+    class_avgs, shifts = class2d_averaging(
         images_fft=images,
         ctfs=ctfs,
         angles=angles,
         shifts=shifts,
         assignments=assignments,
-        centers_rhs=False,
+        centers_rhs=True,
         n_images_in_parallel=n_images_in_parallel,
     )
 
     class_avgs_as_array = compute_class_averages(
-        class_avgs, mask_operator, image_config, True, None
+        class_avgs, mask_operator, image_config, False, None
     )
 
     return Class2DSolution(

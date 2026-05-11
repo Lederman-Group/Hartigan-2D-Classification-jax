@@ -153,7 +153,7 @@ def compute_class_averages(
     filter,
 ):
     return class_averages_as_object.get(
-        mask_operator, image_config, centers_image, filter
+        image_config, mask_operator, centers_image, filter
     )
 
 
@@ -240,7 +240,7 @@ def compute_final_classes(
             shifts=shifts_batch,
             assignments=assignments_batch,
             n_images_in_parallel=n_images_in_parallel,
-        )
+        )[0]
 
         class_averages_lhs += class_avgs_batch.lhs
         class_averages_rhs += class_avgs_batch.rhs

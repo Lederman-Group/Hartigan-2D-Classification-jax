@@ -15,8 +15,8 @@ class Class2DAverage(eqx.Module):
 
     def get(
         self,
-        mask_operator: FourierMask,
         image_config: BasicImageConfig,
+        mask_operator: FourierMask | None = None,
         centers_image: bool = False,
         filter: cxim.AbstractFourierOperator | None = None,
     ) -> Complex[Array, "y_dim x_dim"]:
@@ -33,7 +33,9 @@ class Class2DAverage(eqx.Module):
             )
         if filter is not None:
             class_average = filter(class_average)
-        return mask_operator(class_average)
+        if mask_operator is not None:
+            class_average = mask_operator(class_average)
+        return class_average
 
 
 class Class2DAveraging(eqx.Module):
@@ -70,7 +72,7 @@ class Class2DAveraging(eqx.Module):
         *,
         centers_rhs: bool = False,
         n_images_in_parallel: int = 1,
-    ) -> Class2DAverage:
+    ) -> tuple[Class2DAverage, Float[Array, "n_images n_classes 2"]]:
         frequency_grid = self.image_config.get_frequency_grid(full=True, physical=False)
 
         assigned_angles = angles[jnp.arange(images_fft.shape[0]), assignments]
@@ -94,7 +96,7 @@ class Class2DAveraging(eqx.Module):
         )
 
         # print("averaging")
-        class_averages = filter_bmap(
+        class_averages, centers_of_mass = filter_bmap(
             lambda x: _compute_class_avg(
                 adj_images, assignments, adj_ctfs2, x, self.image_config, centers_rhs
             ),
@@ -102,7 +104,9 @@ class Class2DAveraging(eqx.Module):
             batch_size=1,
         )
 
-        return class_averages
+        shifts += centers_of_mass[None, ...]
+
+        return class_averages, shifts
 
 
 @eqx.filter_vmap(in_axes=(0, 0, 0, None))
@@ -161,10 +165,10 @@ def _adj_rotate_image_batch(
 
 
 @eqx.filter_jit
-@eqx.filter_vmap(in_axes=(None, None, None, 0, None, None))
+@eqx.filter_vmap(in_axes=(None, None, None, 0, None, None), out_axes=(0, 0))
 def _compute_class_avg(
     adj_images, assignments, adj_ctfs2, cluster_idx, image_config, centers_rhs
-):
+) -> tuple[Class2DAverage, Float[Array, "2"]]:
     def _masked_sum_reduce():
         where_cluster = jnp.where(cluster_mask, True, False)[:, None, None]
         _class_avg_lhs = jnp.sum(
@@ -202,12 +206,16 @@ def _compute_class_avg(
             center_of_mass=com,
             frequency_grid=frequency_grid,
         )
-    return Class2DAverage(lhs=class_avg_lhs, rhs=class_avg_rhs)
+
+    else:
+        com = jnp.zeros(2)
+
+    return Class2DAverage(lhs=class_avg_lhs, rhs=class_avg_rhs), com
 
 
 def _safe_divide(
     numerator: Complex[Array, "y_dim x_dim"], denominator: Complex[Array, "y_dim x_dim"]
-):
+) -> Complex[Array, "y_dim x_dim"]:
     return jax.lax.cond(
         jnp.isclose(denominator, 0.0).all(),
         lambda: jnp.zeros_like(numerator),
@@ -220,10 +228,10 @@ def _compute_image_com(
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
 ) -> Float[Array, "2"]:
     image = -cxim.ifftn(image_fft).real
-    # weights = (image * jnp.conj(image)).real
-
     image = jnp.maximum(image, -0.3 * image.max())
     weights = jnp.maximum(image, 0.0)
+
+    # weights = (image * jnp.conj(image)).real
 
     total_weight = weights.sum()
     safe_weight = jnp.where(total_weight > 1e-8, total_weight, 1.0)
@@ -239,7 +247,7 @@ def _center_image(
     image_fft: Complex[Array, "y_dim x_dim"],
     center_of_mass: Float[Array, "2"],
     frequency_grid: Float[Array, "y_dim x_dim 2"],
-) -> Float[Array, "y_dim x_dim"]:
+) -> Complex[Array, "y_dim x_dim"]:
     x_center = center_of_mass[0]
     y_center = center_of_mass[1]
 
