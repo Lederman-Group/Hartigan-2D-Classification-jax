@@ -1,71 +1,73 @@
+from typing_extensions import override
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
-from jaxtyping import Array, Complex, Float, Int
+from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
 from .._averaging import Class2DAverage
+from .._utility_classes import Class2DCarry, Class2DData
 from .base_assignment import BaseClassAssignment
 
 
-class HartiganClassAssignment(BaseClassAssignment):
+class HartiganClassAssignment(BaseClassAssignment, stric=True):
     """Class for assigning clusters in K-means clustering using Hartigan's algorithm."""
 
-    image_config: BasicImageConfig
-    mask_operator: FourierMask
+    n_classes: int
 
+    @override
     def __call__(
         self,
-        images: Complex[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
-        angles: Float[Array, "n_images n_classes"],
-        shifts: Float[Array, "n_images n_classes 2"],
-        class_averages: Class2DAverage,
-        curr_assignments: Int[Array, " n_images"],
-        n_classes: int,
+        data: Class2DData,
+        carry: Class2DCarry,
+        image_config: BasicImageConfig,
+        mask: FourierMask,
         *,
+        key: PRNGKeyArray | None = None,
+        uncertainty: float = 0.0,
         n_images_in_parallel: int = 1,
         n_classes_in_parallel: int = 1,
     ) -> Int[Array, " n_images"]:
         return _compute_assignments_bhartigan(
-            images=images,
-            ctfs=ctfs,
-            angles=angles,
-            shifts=shifts,
-            class_averages=class_averages,
-            n_classes=n_classes,
-            assignments=curr_assignments,
-            image_config=self.image_config,
-            mask_operator=self.mask_operator,
+            images_fft=data.images_fft,
+            ctfs=data.ctfs,
+            angles=data.angles,
+            shifts=data.shifts,
+            class_averages=carry.class_averages,
+            n_classes=self.n_classes,
+            assignments=carry.assignments,
+            image_config=image_config,
+            mask=mask,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
         )
 
 
 def _apply_mv_rotation_and_shift(
-    image,
+    image_fft: Complex[Array, "y_dim x_dim"],
     rotation_op: RotateFFT,
     shift_op: PhaseShiftFFT,
-):
-    return shift_op.mv(rotation_op.mv(image))
+) -> Complex[Array, "y_dim x_dim"]:
+    return shift_op.mv(rotation_op.mv(image_fft))
     # return rotation_op.mv(image)
 
 
 def _apply_adj_mv_rotation_and_shift(
-    image,
+    image_fft: Complex[Array, "y_dim x_dim"],
     rotation_op: RotateFFT,
     shift_op: PhaseShiftFFT,
-):
-    return rotation_op.adj_mv(shift_op.adj_mv(image))
-    # return rotation_op.adj_mv(image)
+) -> Complex[Array, "y_dim x_dim"]:
+    return rotation_op.adj_mv(shift_op.adj_mv(image_fft))
+    # return rotation_op.adj_mv(image_fft)
 
 
 #### Assignment utils ####
 def _compute_hartigan_score(
-    image: Complex[Array, "y_dim x_dim"],
+    image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
     shift: Float[Array, "2"],
@@ -73,7 +75,7 @@ def _compute_hartigan_score(
     class_idx: Int[Array, ""],
     assignment: Int[Array, ""],
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
 ) -> Float[Array, ""]:
     sign = jax.lax.cond(
         class_idx != assignment,
@@ -90,11 +92,11 @@ def _compute_hartigan_score(
         abs_ctf2,
     )
 
-    rotation_op = RotateFFT(angle, frequency_grid, dtype=image.dtype)
+    rotation_op = RotateFFT(angle, frequency_grid, dtype=image_fft.dtype)
 
     class_average_as_array = class_average.get(
         image_config=image_config,
-        mask_operator=mask_operator,
+        mask=mask,
         centers_image=False,
         filter=None,
     )
@@ -102,10 +104,10 @@ def _compute_hartigan_score(
     pert_class_average = Class2DAverage(
         lhs=class_average.lhs + sign * adj_ctf2,
         rhs=class_average.rhs
-        + sign * _apply_adj_mv_rotation_and_shift(ctf * image, rotation_op, shift_op),
+        + sign * _apply_adj_mv_rotation_and_shift(ctf * image_fft, rotation_op, shift_op),
     ).get(
         image_config=image_config,
-        mask_operator=mask_operator,
+        mask=mask,
         centers_image=False,
         filter=None,
     )
@@ -120,8 +122,8 @@ def _compute_hartigan_score(
 
     distance_to_perturbed = jnp.sum(
         jnp.abs(
-            image
-            - mask_operator(
+            image_fft
+            - mask(
                 ctf
                 * _apply_mv_rotation_and_shift(pert_class_average, rotation_op, shift_op)
             )
@@ -131,7 +133,7 @@ def _compute_hartigan_score(
     )
 
     # distance_to_perturbed = jnp.sum(
-    #     jnp.abs(mask_operator(image - ctf * rotation_op.mv(pert_class_avg))) ** 2,
+    #     jnp.abs(mask(image - ctf * rotation_op.mv(pert_class_avg))) ** 2,
     #     axis=(-2, -1),
     # )
 
@@ -142,7 +144,7 @@ def _compute_hartigan_score(
 
 @eqx.filter_vmap(in_axes=(None, None, 0, 0, 0, 0, 0, None, None, None))
 def _compute_hartigan_score_per_centroid(
-    image: Complex[Array, "y_dim x_dim"],
+    image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
     shift: Float[Array, "2"],
@@ -151,13 +153,13 @@ def _compute_hartigan_score_per_centroid(
     cluster_population: Int[Array, ""],
     assignment: Int[Array, ""],
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
 ) -> Float[Array, ""]:
     return jax.lax.cond(
         jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
         lambda _: -jnp.inf,
         lambda _: _compute_hartigan_score(
-            image,
+            image_fft,
             ctf,
             angle,
             shift,
@@ -165,7 +167,7 @@ def _compute_hartigan_score_per_centroid(
             centroid_idx,
             assignment,
             image_config,
-            mask_operator,
+            mask,
         ),
         operand=None,
     )
@@ -173,7 +175,7 @@ def _compute_hartigan_score_per_centroid(
 
 @eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, 0, None, None, None))
 def _compute_hartigan_score_per_image(
-    image: Complex[Array, "y_dim x_dim"],
+    image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
     angles: Float[Array, "n_images n_classes"],
     shifts: Float[Array, "n_images n_classes 2"],
@@ -182,12 +184,12 @@ def _compute_hartigan_score_per_image(
     n_classes: int,
     assignment: Int[Array, ""],
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     n_classes_in_parallel: int,
 ) -> Float[Array, " n_classes"]:
     return filter_bmap(
         lambda x: _compute_hartigan_score_per_centroid(
-            image,
+            image_fft,
             ctf,
             x[0],
             x[1],
@@ -196,7 +198,7 @@ def _compute_hartigan_score_per_image(
             x[4],
             assignment,
             image_config,
-            mask_operator,
+            mask,
         ),
         xs=(
             angles,
@@ -211,7 +213,7 @@ def _compute_hartigan_score_per_image(
 
 @eqx.filter_jit
 def _compute_assignments_bhartigan(
-    images: Complex[Array, "n_images y_dim x_dim"],
+    images_fft: Complex[Array, "n_images y_dim x_dim"],
     ctfs: Float[Array, "n_images y_dim x_dim"],
     angles: Float[Array, "n_images n_classes"],
     shifts: Float[Array, "n_images n_classes 2"],
@@ -219,7 +221,7 @@ def _compute_assignments_bhartigan(
     n_classes: int,
     assignments: Int[Array, " n_images"],
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     n_images_in_parallel: int,
     n_classes_in_parallel: int,
 ) -> Float[Array, " n_images"]:
@@ -235,10 +237,10 @@ def _compute_assignments_bhartigan(
             n_classes,
             x[4],
             image_config,
-            mask_operator,
+            mask,
             n_classes_in_parallel,
         ),
-        xs=(images, ctfs, angles, shifts, assignments),
+        xs=(images_fft, ctfs, angles, shifts, assignments),
         batch_size=n_images_in_parallel,
     )
     return jnp.argmin(scores, axis=1)

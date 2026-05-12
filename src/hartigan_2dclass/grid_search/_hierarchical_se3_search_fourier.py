@@ -22,8 +22,6 @@ class AbstractFourierHierarchicalSE3Search(eqx.Module, strict=True):
     base_indices = eqx.AbstractVar[Int[Array, " n_base_angles"]]
     n_candidates: eqx.AbstractVar[int]
     n_rounds: eqx.AbstractVar[int]
-    image_config: eqx.AbstractVar[BasicImageConfig]
-    shift_search_area: eqx.AbstractVar[Float[Array, " y_dim x_dim"]]
 
     @abc.abstractmethod
     def step(
@@ -37,9 +35,10 @@ class AbstractFourierHierarchicalSE3Search(eqx.Module, strict=True):
     @abc.abstractmethod
     def search(
         self,
-        target_image_fft: Complex[Array, "y_dim x_dim"],
-        ref_image_fft: Complex[Array, "y_dim x_dim"],
-        filter: Inexact[Array, "y_dim x_dim"] | None = None,
+        image_fft: Complex[Array, "y_dim x_dim"],
+        ctf: Float[Array, "y_dim x_dim"],
+        class_average: Complex[Array, "y_dim x_dim"],
+        image_config: BasicImageConfig,
         *,
         n_angles_in_parallel: int = 1,
         n_shifts_in_parallel: int = 1,
@@ -47,30 +46,27 @@ class AbstractFourierHierarchicalSE3Search(eqx.Module, strict=True):
         raise NotImplementedError
 
 
-class FourierSpaceHierarchicaSE3CorrSearch(AbstractFourierHierarchicalSE3Search):
+class FourierSpaceHierarchicaSE3CorrSearch(
+    AbstractFourierHierarchicalSE3Search, strict=True
+):
     base_res: Int[Array, ""]
     base_angles: Float[Array, " n_base_angles"]
     base_indices: Int[Array, " n_base_angles"]
     n_candidates: int
     n_rounds: int
-    image_config: BasicImageConfig
-    shift_search_area: Float[Array, " y_dim x_dim"]
+    shift_search_width_fraction: float = 0.5
 
     def __init__(
         self,
-        image_config: BasicImageConfig,
-        shift_search_area: Float[Array, " y_dim x_dim"],
         base_res: int = 1,
         n_candidates: int = 6,
         n_rounds: int = 5,
     ):
         self.n_candidates = n_candidates
         self.n_rounds = n_rounds
-        self.image_config = image_config
         self.base_res = jnp.asarray(base_res)
         self.base_angles = jnp.rad2deg(_grid_s1(resol=base_res))
         self.base_indices = jnp.arange(len(self.base_angles))
-        self.shift_search_area = shift_search_area
 
     @override
     def step(
@@ -90,20 +86,30 @@ class FourierSpaceHierarchicaSE3CorrSearch(AbstractFourierHierarchicalSE3Search)
     @override
     def search(
         self,
-        target_image_fft: Complex[Array, "y_dim x_dim"],
-        ref_image_fft: Complex[Array, "y_dim x_dim"],
-        filter: Inexact[Array, "y_dim x_dim"] | None = None,
+        image_fft: Complex[Array, "y_dim x_dim"],
+        ctf: Float[Array, "y_dim x_dim"],
+        class_average: Complex[Array, "y_dim x_dim"],
+        image_config: BasicImageConfig,
         *,
         n_angles_in_parallel: int = 1,
         n_shifts_in_parallel: int = 1,
     ) -> tuple[Float[Array, ""], Float[Array, " 2"]]:
+        coordinate_grid = image_config.get_coordinate_grid(physical=False)
+        box_size = image_config.shape[0]
+        shift_search_area = cxim.Rectangular2DCosineMask(
+            coordinate_grid,
+            x_width=box_size * self.shift_search_width_fraction,
+            y_width=box_size * self.shift_search_width_fraction,
+            rolloff_width=0.1,
+        ).get()
+
         _, correlations = _compute_correlation_at_optimal_shift_batch_crosscor(
             self.base_angles,
-            target_image_fft,
-            ref_image_fft,
-            filter,
-            self.shift_search_area,
-            self.image_config,
+            image_fft,
+            ctf,
+            class_average,
+            shift_search_area,
+            image_config,
             n_angles_in_parallel,
         )
 
@@ -120,11 +126,11 @@ class FourierSpaceHierarchicaSE3CorrSearch(AbstractFourierHierarchicalSE3Search)
             # jax.debug.print("Corr shape: {n_angles}", n_angles=correlations.shape)
             _, correlations = _compute_correlation_at_optimal_shift_batch_crosscor(
                 next_angles,
-                target_image_fft,
-                ref_image_fft,
-                filter,
-                self.shift_search_area,
-                self.image_config,
+                image_fft,
+                ctf,
+                class_average,
+                shift_search_area,
+                image_config,
                 n_angles_in_parallel,
             )
 
@@ -133,11 +139,11 @@ class FourierSpaceHierarchicaSE3CorrSearch(AbstractFourierHierarchicalSE3Search)
 
         shifts, correlations = _compute_correlation_at_optimal_shift_batch_crosscor(
             next_angles,
-            target_image_fft,
-            ref_image_fft,
-            filter,
-            self.shift_search_area,
-            self.image_config,
+            image_fft,
+            ctf,
+            class_average,
+            shift_search_area,
+            image_config,
             n_angles_in_parallel,
         )
         best_angle = next_angles[correlations.argmax()]
@@ -149,26 +155,24 @@ class FourierSpaceHierarchicaSE3CorrSearch(AbstractFourierHierarchicalSE3Search)
 def _compute_correlation_at_optimal_shift_crosscor(
     angle: Float[Array, ""],
     target_image_fft: Complex[Array, "y_dim x_dim"],
-    ref_image_fft: Complex[Array, "y_dim x_dim"],
-    filter: Inexact[Array, "y_dim x_dim"] | None,
+    ctf: Float[Array, "y_dim x_dim"],
+    class_average: Complex[Array, "y_dim x_dim"],
     shift_search_area: Float[Array, " y_dim x_dim"],
     image_config: BasicImageConfig,
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
     frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
     coordinate_grid = image_config.get_coordinate_grid(physical=False)
 
-    rotated_ref_fft = RotateFFT(angle, frequency_grid, ref_image_fft.dtype).mv(
-        ref_image_fft
+    rot_class_average = RotateFFT(angle, frequency_grid, class_average.dtype).mv(
+        class_average
     )
+    rot_class_average = rot_class_average * ctf
 
-    if filter is not None:
-        rotated_ref_fft = rotated_ref_fft * filter
-
-    cross_corr_image = jnp.abs(cxim.ifftn(target_image_fft * rotated_ref_fft.conj()))
+    cross_corr_image = jnp.abs(cxim.ifftn(target_image_fft * rot_class_average.conj()))
 
     mult_factor = target_image_fft.shape[0]
     cross_corr_image *= mult_factor**2 / (
-        jnp.linalg.norm(target_image_fft) * jnp.linalg.norm(rotated_ref_fft) + 1e-8
+        jnp.linalg.norm(target_image_fft) * jnp.linalg.norm(rot_class_average) + 1e-8
     )
 
     cross_corr_image = jnp.where(shift_search_area > 1e-3, cross_corr_image, -jnp.inf)
@@ -185,14 +189,14 @@ def _compute_correlation_at_optimal_shift_batch_crosscor(
     angles: Float[Array, " n_angles"],
     target_image: Float[Array, "y_dim x_dim"],
     ref_image: Float[Array, "y_dim x_dim"],
-    filter: Inexact[Array, "y_dim x_dim"] | None,
+    ctf: Inexact[Array, "y_dim x_dim"] | None,
     shift_search_area: Float[Array, " y_dim x_dim"],
     image_config: BasicImageConfig,
     n_angles_in_parallel: int,
 ) -> tuple[Float[Array, " n_angles 2"], Float[Array, " n_angles"]]:
     return filter_bmap(
         lambda x: _compute_correlation_at_optimal_shift_crosscor(
-            x, target_image, ref_image, filter, shift_search_area, image_config
+            x, target_image, ref_image, ctf, shift_search_area, image_config
         ),
         angles,
         batch_size=n_angles_in_parallel,

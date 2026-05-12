@@ -26,7 +26,7 @@ class Abstract2DClass(eqx.Module):
         self,
         key: PRNGKeyArray,
         relion_dataset: RelionParticleDataset,
-        mask_operator: FourierMask,
+        mask: FourierMask,
         ds_box_size: int | None = None,
         *,
         n_images_in_parallel: int = 1,

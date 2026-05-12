@@ -39,7 +39,7 @@ from ._init_strategies import initialize_classes
 #     class_average: Class2DAveraging,
 #     class_idx: Int[Array, ""],
 #     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
-#     mask_operator: FourierMask,
+#     mask: FourierMask,
 # ) -> Float[Array, ""]:
 #     mult_fact = jax.lax.cond(
 #         class_idx != assignment,
@@ -53,7 +53,7 @@ from ._init_strategies import initialize_classes
 #     pert_class_avg = Class2DAverage(
 #         lhs=class_average.lhs + mult_fact * adj_ctf2,
 #         rhs=class_average.rhs + mult_fact * rotation_op.adj_mv(ctf * image),
-#     ).get(mask_operator)
+#     ).get(mask)
 
 #     return se3_grid_search.search(image, pert_class_avg, ctf)
 
@@ -80,7 +80,7 @@ class Hartigan2DClass(Abstract2DClass):
         self,
         key: PRNGKeyArray,
         relion_dataset: RelionParticleDataset,
-        mask_operator: FourierMask,
+        mask: FourierMask,
         ds_box_size: int | None = None,
         *,
         n_images_in_parallel: int = 1,
@@ -141,7 +141,7 @@ class Hartigan2DClass(Abstract2DClass):
 
         lloyd_assigner = LloydClassAssignment(
             image_config=image_config,
-            mask_operator=mask_operator,
+            mask=mask,
         )
         class2d_averaging = Class2DAveraging(
             n_classes=self.n_classes,
@@ -149,7 +149,7 @@ class Hartigan2DClass(Abstract2DClass):
         )
         hart_assigner = HartiganClassAssignment(
             image_config=image_config,
-            mask_operator=mask_operator,
+            mask=mask,
         )
 
         print("Running Hartigan's algorithm for 2D classification...")
@@ -163,7 +163,7 @@ class Hartigan2DClass(Abstract2DClass):
             class2d_averaging=class2d_averaging,
             se3_grid_search=self.se3_grid_search,
             image_config=image_config,
-            mask_operator=mask_operator,
+            mask=mask,
             max_iters=self.max_iters,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
@@ -178,7 +178,7 @@ class Hartigan2DClass(Abstract2DClass):
             lloyd_assigner=lloyd_assigner,
             class2d_averaging=class2d_averaging,
             se3_grid_search=self.se3_grid_search,
-            mask_operator=mask_operator,
+            mask=mask,
             ds_box_size=ds_box_size,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
@@ -235,7 +235,7 @@ def _run_2dclass_hartigan_kmeans(
     class2d_averaging: Class2DAveraging,
     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     *,
     max_iters: int,
     n_images_in_parallel: int,
@@ -251,14 +251,14 @@ def _run_2dclass_hartigan_kmeans(
         images,
         ctfs,
         n_classes,
-        mask_operator,
+        mask,
         class2d_averaging,
         image_config,
         n_images_in_parallel=n_images_in_parallel,
     )
 
     class_avgs_as_array = compute_class_averages(
-        class_avgs, mask_operator, image_config, True, lp_filter
+        class_avgs, mask, image_config, True, lp_filter
     )
     if diagnostic_output_dir is not None:
         _plot_class_averages(
@@ -309,7 +309,7 @@ def _run_2dclass_hartigan_kmeans(
         )
 
         class_avgs_as_array = compute_class_averages(
-            class_avgs, mask_operator, image_config, False, None
+            class_avgs, mask, image_config, False, None
         )
         if diagnostic_output_dir is not None:
             _plot_class_averages(
@@ -357,7 +357,7 @@ def _run_2dclass_hartigan_kmeans(
     )
 
     class_avgs_as_array = compute_class_averages(
-        class_avgs, mask_operator, image_config, False, None
+        class_avgs, mask, image_config, False, None
     )
     return Class2DSolution(
         class_averages=class_avgs_as_array,

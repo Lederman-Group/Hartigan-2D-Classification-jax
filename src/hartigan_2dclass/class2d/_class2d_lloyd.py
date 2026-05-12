@@ -51,7 +51,7 @@ class Lloyd2DClass(eqx.Module):
         self,
         key: PRNGKeyArray,
         relion_dataset: RelionParticleDataset,
-        mask_operator: FourierMask,
+        mask: FourierMask,
         ds_box_size: int | None = None,
         *,
         n_images_in_parallel: int = 1,
@@ -113,7 +113,7 @@ class Lloyd2DClass(eqx.Module):
         # initialize classes
         lloyd_assigner = LloydClassAssignment(
             image_config=image_config,
-            mask_operator=mask_operator,
+            mask=mask,
         )
         class2d_averaging = Class2DAveraging(
             n_classes=self.n_classes,
@@ -129,7 +129,7 @@ class Lloyd2DClass(eqx.Module):
             lloyd_assigner,
             class2d_averaging,
             se3_grid_search=self.se3_grid_search,
-            mask_operator=mask_operator,
+            mask=mask,
             image_config=image_config,
             max_iters=self.max_iters,
             n_images_in_parallel=n_images_in_parallel,
@@ -146,7 +146,7 @@ class Lloyd2DClass(eqx.Module):
             lloyd_assigner=lloyd_assigner,
             class2d_averaging=class2d_averaging,
             se3_grid_search=self.se3_grid_search,
-            mask_operator=mask_operator,
+            mask=mask,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
             n_angles_in_parallel=n_angles_in_parallel,
@@ -197,7 +197,7 @@ def _run_2dclass_lloyd_kmeans(
     lloyd_assigner: LloydClassAssignment,
     class2d_averaging: Class2DAveraging,
     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     image_config: BasicImageConfig,
     *,
     max_iters: int,
@@ -214,7 +214,7 @@ def _run_2dclass_lloyd_kmeans(
         images_fft=images,
         ctfs=ctfs,
         n_classes=n_classes,
-        mask_operator=mask_operator,
+        mask=mask,
         class2d_averaging=class2d_averaging,
         image_config=image_config,
         n_images_in_parallel=n_images_in_parallel,
@@ -222,7 +222,7 @@ def _run_2dclass_lloyd_kmeans(
 
     print("Estimating angles for initial classes")
     class_avgs_as_array = compute_class_averages(
-        initial_class_avgs, mask_operator, image_config, True, lp_filter
+        initial_class_avgs, mask, image_config, True, lp_filter
     )
 
     if diagnostic_output_dir is not None:
@@ -269,7 +269,7 @@ def _run_2dclass_lloyd_kmeans(
         )[0]
 
         class_avgs_as_array = compute_class_averages(
-            class_avgs, mask_operator, image_config, True, None
+            class_avgs, mask, image_config, True, None
         )
 
         angles, shifts = search_angles_and_shifts_all_images(
@@ -324,7 +324,7 @@ def _run_2dclass_lloyd_kmeans(
     )
 
     class_avgs_as_array = compute_class_averages(
-        class_avgs, mask_operator, image_config, True, None
+        class_avgs, mask, image_config, True, None
     )
     return Class2DSolution(
         class_averages=class_avgs_as_array,

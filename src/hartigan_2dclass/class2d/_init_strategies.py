@@ -13,7 +13,7 @@ def initialize_classes(
     images_fft: Complex[Array, "n_images y_dim x_dim"],
     ctfs: Float[Array, "n_images y_dim x_dim"],
     n_classes: int,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     class2d_averaging: Class2DAveraging,
     image_config: BasicImageConfig,
     *,

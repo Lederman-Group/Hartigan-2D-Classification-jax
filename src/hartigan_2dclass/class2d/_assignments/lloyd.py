@@ -1,3 +1,5 @@
+from typing_extensions import override
+
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
@@ -7,22 +9,22 @@ from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
+from .._utility_classes import Class2DCarry, Class2DData
 from .base_assignment import BaseClassAssignment
 
 
-class LloydClassAssignment(BaseClassAssignment):
+class LloydClassAssignment(BaseClassAssignment, stric=True):
     """Class for assigning clusters in K-means clustering using Lloyd's algorithm."""
 
-    image_config: BasicImageConfig
-    mask_operator: FourierMask
+    n_classes: int
 
+    @override
     def __call__(
         self,
-        images: Complex[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
-        angles: Float[Array, "n_images n_classes"],
-        shifts: Float[Array, "n_images n_classes 2"],
-        class_averages_as_array: Complex[Array, "n_classes y_dim x_dim"],
+        data: Class2DData,
+        carry: Class2DCarry,
+        image_config: BasicImageConfig,
+        mask: FourierMask,
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
@@ -30,13 +32,13 @@ class LloydClassAssignment(BaseClassAssignment):
         n_classes_in_parallel: int = 1,
     ) -> Int[Array, " n_images"]:
         return _compute_lloyd_assignments(
-            images,
-            ctfs,
-            angles,
-            shifts,
-            class_averages_as_array,
-            self.image_config,
-            self.mask_operator,
+            images_fft=data.images_fft,
+            ctfs=data.ctfs,
+            angles=data.angles,
+            shifts=data.shifts,
+            class_averages_as_array=carry.class_averages,
+            image_config=image_config,
+            mask=mask,
             key=key,
             uncertainty=uncertainty,
             n_images_in_parallel=n_images_in_parallel,
@@ -46,13 +48,13 @@ class LloydClassAssignment(BaseClassAssignment):
 
 @eqx.filter_vmap(in_axes=(None, None, 0, 0, 0, None, None))
 def _compute_distance(
-    image: Complex[Array, "y_dim x_dim"],
+    image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
     shift: Float[Array, "2"],
     class_avg: Complex[Array, "y_dim x_dim"],
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
 ) -> Float[Array, ""]:
     frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
 
@@ -62,32 +64,32 @@ def _compute_distance(
     shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
 
     transf_class_avg = rotation_op.mv(class_avg)
-    transf_class_avg = mask_operator(transf_class_avg)
+    transf_class_avg = mask(transf_class_avg)
     transf_class_avg = ctf * shift_op.mv(transf_class_avg)
-    diff = mask_operator(image - transf_class_avg)
+    diff = mask(image_fft - transf_class_avg)
     return jnp.sum((diff * jnp.conj(diff)).real)
 
 
 @eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, None))
 def _compute_distance_batch_class(
-    image: Complex[Array, "y_dim x_dim"],
+    image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
     angles: Float[Array, " n_classes"],
     shifts: Float[Array, "n_classes 2"],
     class_avgs: Complex[Array, "n_classes y_dim x_dim"],
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     n_classes_in_parallel: int,
 ) -> Float[Array, " n_classes"]:
     return filter_bmap(
         lambda x: _compute_distance(
-            image,
+            image_fft,
             ctf,
             x[0],
             x[1],
             x[2],
             image_config,
-            mask_operator,
+            mask,
         ),
         xs=(angles, shifts, class_avgs),
         batch_size=n_classes_in_parallel,
@@ -96,13 +98,13 @@ def _compute_distance_batch_class(
 
 @eqx.filter_jit
 def _compute_lloyd_assignments(
-    images: Complex[Array, "n_images y_dim x_dim"],
+    images_fft: Complex[Array, "n_images y_dim x_dim"],
     ctfs: Float[Array, "n_images y_dim x_dim"],
     angles: Float[Array, "n_images n_classes"],
     shifts: Float[Array, "n_images n_classes 2"],
     class_avgs: Complex[Array, "n_classes y_dim x_dim"],
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     *,
     key: PRNGKeyArray | None = None,
     uncertainty: float = 0.0,
@@ -117,10 +119,10 @@ def _compute_lloyd_assignments(
             x[3],
             class_avgs,
             image_config,
-            mask_operator,
+            mask,
             n_classes_in_parallel,
         ),
-        xs=(images, ctfs, angles, shifts),
+        xs=(images_fft, ctfs, angles, shifts),
         batch_size=n_images_in_parallel,
     )
     if key is None or uncertainty == 0.0:

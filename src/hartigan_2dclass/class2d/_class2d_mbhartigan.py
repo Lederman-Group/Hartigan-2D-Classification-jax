@@ -54,7 +54,7 @@ class MBHartigan2DClass(eqx.Module):
         self,
         key: PRNGKeyArray,
         relion_dataset: RelionParticleDataset,
-        mask_operator: FourierMask,
+        mask: FourierMask,
         ds_box_size: int | None = None,
         *,
         n_images_in_parallel: int = 1,
@@ -115,7 +115,7 @@ class MBHartigan2DClass(eqx.Module):
 
         lloyd_assigner = LloydClassAssignment(
             image_config=image_config,
-            mask_operator=mask_operator,
+            mask=mask,
         )
         class2d_averaging = Class2DAveraging(
             n_classes=self.n_classes,
@@ -123,7 +123,7 @@ class MBHartigan2DClass(eqx.Module):
         )
         hart_assigner = HartiganClassAssignment(
             image_config=image_config,
-            mask_operator=mask_operator,
+            mask=mask,
         )
 
         print("Running Hartigan's algorithm for 2D classification...")
@@ -137,7 +137,7 @@ class MBHartigan2DClass(eqx.Module):
             class2d_averaging=class2d_averaging,
             se3_grid_search=self.se3_grid_search,
             image_config=image_config,
-            mask_operator=mask_operator,
+            mask=mask,
             subset_batch_size=self.subset_batch_size,
             max_iters=self.max_iters,
             n_images_in_parallel=n_images_in_parallel,
@@ -154,7 +154,7 @@ class MBHartigan2DClass(eqx.Module):
             lloyd_assigner=lloyd_assigner,
             class2d_averaging=class2d_averaging,
             se3_grid_search=self.se3_grid_search,
-            mask_operator=mask_operator,
+            mask=mask,
             ds_box_size=ds_box_size,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
@@ -211,7 +211,7 @@ def _run_2dclass_mbhartigan_kmeans(
     class2d_averaging: Class2DAveraging,
     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
     image_config: BasicImageConfig,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     subset_batch_size: int,
     *,
     max_iters: int,
@@ -228,14 +228,14 @@ def _run_2dclass_mbhartigan_kmeans(
         images,
         ctfs,
         n_classes,
-        mask_operator,
+        mask,
         class2d_averaging,
         image_config,
         n_images_in_parallel=n_images_in_parallel,
     )
 
     class_avgs_as_array = compute_class_averages(
-        class_avgs, mask_operator, image_config, True, lp_filter
+        class_avgs, mask, image_config, True, lp_filter
     )
     if diagnostic_output_dir is not None:
         _plot_class_averages(
@@ -287,7 +287,7 @@ def _run_2dclass_mbhartigan_kmeans(
         )
 
         class_avgs_as_array = compute_class_averages(
-            class_avgs, mask_operator, image_config, False, None
+            class_avgs, mask, image_config, False, None
         )
 
         key_subset, subkey = jr.split(key_subset)
@@ -364,7 +364,7 @@ def _run_2dclass_mbhartigan_kmeans(
     #     )
 
     #     class_avgs_as_array = compute_class_averages(
-    #         class_avgs, mask_operator, image_config, False, None
+    #         class_avgs, mask, image_config, False, None
     #     )
 
     #     assignments = hart_assigner(
@@ -419,7 +419,7 @@ def _run_2dclass_mbhartigan_kmeans(
     )
 
     class_avgs_as_array = compute_class_averages(
-        class_avgs, mask_operator, image_config, False, None
+        class_avgs, mask, image_config, False, None
     )
 
     return Class2DSolution(

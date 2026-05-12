@@ -4,38 +4,11 @@ import jax
 import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
-from jaxtyping import Array, Complex, Float, Int
+from jaxtyping import Array, Complex, Float
 
-from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
+from hartigan_2dclass.operators import PhaseShiftFFT, RotateFFT
 
-
-class Class2DAverage(eqx.Module):
-    lhs: Complex[Array, "y_dim x_dim"]
-    rhs: Complex[Array, "y_dim x_dim"]
-
-    def get(
-        self,
-        image_config: BasicImageConfig,
-        mask_operator: FourierMask | None = None,
-        centers_image: bool = False,
-        filter: cxim.AbstractFourierOperator | None = None,
-    ) -> Complex[Array, "y_dim x_dim"]:
-        class_average = _safe_divide(self.rhs, self.lhs)
-        if centers_image:
-            class_average_com = _compute_image_com(
-                class_average,
-                image_config.get_coordinate_grid(physical=False),
-            )
-            class_average = _center_image(
-                class_average,
-                center_of_mass=class_average_com,
-                frequency_grid=image_config.get_frequency_grid(full=True, physical=False),
-            )
-        if filter is not None:
-            class_average = filter(class_average)
-        if mask_operator is not None:
-            class_average = mask_operator(class_average)
-        return class_average
+from ._utility_classes import Class2DAverage, Class2DCarry, Class2DData
 
 
 class Class2DAveraging(eqx.Module):
@@ -56,31 +29,28 @@ class Class2DAveraging(eqx.Module):
     """
 
     n_classes: int
-    image_config: BasicImageConfig
-
-    def __init__(self, n_classes: int, image_config: BasicImageConfig):
-        self.n_classes = n_classes
-        self.image_config = image_config
 
     def __call__(
         self,
-        images_fft: Complex[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
-        angles: Float[Array, "n_images n_classes"],
-        shifts: Float[Array, "n_images n_classes 2"],
-        assignments: Int[Array, " n_images"],
+        data: Class2DData,
+        carry: Class2DCarry,
+        image_config: BasicImageConfig,
         *,
         centers_rhs: bool = False,
         n_images_in_parallel: int = 1,
-    ) -> tuple[Class2DAverage, Float[Array, "n_images n_classes 2"]]:
-        frequency_grid = self.image_config.get_frequency_grid(full=True, physical=False)
+    ) -> Class2DCarry:
+        frequency_grid = image_config.get_frequency_grid(full=True, physical=False)
 
-        assigned_angles = angles[jnp.arange(images_fft.shape[0]), assignments]
-        assigned_shifts = shifts[jnp.arange(images_fft.shape[0]), assignments]
+        assigned_angles = carry.angles[
+            jnp.arange(data.images_fft.shape[0]), carry.assignments
+        ]
+        assigned_shifts = carry.shifts[
+            jnp.arange(data.images_fft.shape[0]), carry.assignments
+        ]
 
         # print("Adjoint images")
         adj_images = _adj_rotate_and_translate_image_batch(
-            ctfs * images_fft,
+            data.ctfs * data.images_fft,
             assigned_angles,
             assigned_shifts,
             frequency_grid,
@@ -89,7 +59,7 @@ class Class2DAveraging(eqx.Module):
 
         # print("Adjoint ctfs^2")
         adj_ctfs2 = _adj_rotate_image_batch(
-            jnp.abs(ctfs) ** 2,
+            jnp.abs(data.ctfs) ** 2,
             assigned_angles,
             frequency_grid,
             n_images_in_parallel=n_images_in_parallel,
@@ -98,15 +68,25 @@ class Class2DAveraging(eqx.Module):
         # print("averaging")
         class_averages, centers_of_mass = filter_bmap(
             lambda x: _compute_class_avg(
-                adj_images, assignments, adj_ctfs2, x, self.image_config, centers_rhs
+                adj_images,
+                carry.assignments,
+                adj_ctfs2,
+                x,
+                self.image_config,
+                centers_rhs,
             ),
             xs=jnp.arange(self.n_classes),
             batch_size=1,
         )
 
-        shifts += centers_of_mass[None, ...]
+        shifts = carry.shifts + centers_of_mass[None, ...]
 
-        return class_averages, shifts
+        return Class2DCarry(
+            class_averages=class_averages,
+            angles=carry.angles,
+            shifts=shifts,
+            assignments=carry.assignments,
+        )
 
 
 @eqx.filter_vmap(in_axes=(0, 0, 0, None))

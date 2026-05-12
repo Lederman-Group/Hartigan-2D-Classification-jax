@@ -147,14 +147,12 @@ def compute_ctf(
 @eqx.filter_vmap(in_axes=(0, None, None, None, None))
 def compute_class_averages(
     class_averages_as_object: Class2DAverage,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     image_config: BasicImageConfig,
     centers_image: bool,
     filter,
 ):
-    return class_averages_as_object.get(
-        image_config, mask_operator, centers_image, filter
-    )
+    return class_averages_as_object.get(image_config, mask, centers_image, filter)
 
 
 ############### Computing class averages with all images ################################
@@ -164,7 +162,7 @@ def compute_final_classes(
     lloyd_assigner: LloydClassAssignment,
     class2d_averaging: Class2DAveraging,
     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
-    mask_operator: FourierMask,
+    mask: FourierMask,
     ds_box_size: int | None = None,
     *,
     n_images_in_parallel: int,
@@ -252,7 +250,7 @@ def compute_final_classes(
     class_averages = Class2DAverage(lhs=class_averages_lhs, rhs=class_averages_rhs)
 
     class_averages_fft = compute_class_averages(
-        class_averages, mask_operator, image_config, True, None
+        class_averages, mask, image_config, True, None
     )
 
     assignments = jnp.asarray(assignments)
