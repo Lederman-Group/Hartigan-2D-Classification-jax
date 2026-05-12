@@ -3,7 +3,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
-from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Complex, Float
 
 from hartigan_2dclass.operators import PhaseShiftFFT, RotateFFT
@@ -34,12 +33,11 @@ class Class2DAveraging(eqx.Module):
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        image_config: BasicImageConfig,
         *,
         centers_rhs: bool = False,
         n_images_in_parallel: int = 1,
     ) -> Class2DCarry:
-        frequency_grid = image_config.get_frequency_grid(full=True, physical=False)
+        frequency_grid = data.image_config.get_frequency_grid(full=True, physical=False)
 
         assigned_angles = carry.angles[
             jnp.arange(data.images_fft.shape[0]), carry.assignments
@@ -72,7 +70,7 @@ class Class2DAveraging(eqx.Module):
                 carry.assignments,
                 adj_ctfs2,
                 x,
-                self.image_config,
+                data.image_config,
                 centers_rhs,
             ),
             xs=jnp.arange(self.n_classes),

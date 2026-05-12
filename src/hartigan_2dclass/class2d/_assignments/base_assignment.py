@@ -1,10 +1,7 @@
 import abc
 
 import equinox as eqx
-from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Int, PRNGKeyArray
-
-from hartigan_2dclass.operators import FourierMask
 
 from .._utility_classes import Class2DCarry, Class2DData
 
@@ -19,8 +16,6 @@ class BaseClassAssignment(eqx.Module, strict=True):
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        image_config: BasicImageConfig,
-        mask: FourierMask,
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,

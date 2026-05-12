@@ -4,22 +4,6 @@ from jaxtyping import Array, Complex, Float, Int
 
 from hartigan_2dclass.operators import FourierMask
 
-from ._averaging import Class2DAverage
-
-
-class Class2DCarry(eqx.Module):
-    assignments: Int[Array, " n_images"]
-    angles: Float[Array, "n_images n_classes"]
-    shifts: Float[Array, "n_images n_classes 2"]
-    class_averages: Class2DAverage
-
-
-class Class2DData(eqx.Module):
-    images_fft: Complex[Array, "n_images y_dim x_dim"]
-    ctfs: Float[Array, "n_images y_dim x_dim"]
-    image_config: BasicImageConfig
-    mask: FourierMask
-
 
 class Class2DAverage(eqx.Module):
     """
@@ -42,3 +26,17 @@ class Class2DAverage(eqx.Module):
 
     lhs: Complex[Array, "y_dim x_dim"]
     rhs: Complex[Array, "y_dim x_dim"]
+
+
+class Class2DCarry(eqx.Module):
+    assignments: Int[Array, " n_images"]
+    angles: Float[Array, "n_images n_classes"]
+    shifts: Float[Array, "n_images n_classes 2"]
+    class_averages: Class2DAverage
+
+
+class Class2DData(eqx.Module):
+    images_fft: Complex[Array, "n_images y_dim x_dim"]
+    ctfs: Float[Array, "n_images y_dim x_dim"]
+    image_config: BasicImageConfig
+    mask: FourierMask

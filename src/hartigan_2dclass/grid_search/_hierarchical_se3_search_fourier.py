@@ -54,10 +54,11 @@ class FourierSpaceHierarchicaSE3CorrSearch(
     base_indices: Int[Array, " n_base_angles"]
     n_candidates: int
     n_rounds: int
-    shift_search_width_fraction: float = 0.5
+    shift_search_width_fraction: Float[Array, ""]
 
     def __init__(
         self,
+        shift_search_width_fraction: float,
         base_res: int = 1,
         n_candidates: int = 6,
         n_rounds: int = 5,
@@ -67,6 +68,7 @@ class FourierSpaceHierarchicaSE3CorrSearch(
         self.base_res = jnp.asarray(base_res)
         self.base_angles = jnp.rad2deg(_grid_s1(resol=base_res))
         self.base_indices = jnp.arange(len(self.base_angles))
+        self.shift_search_width_fraction = jnp.asarray(shift_search_width_fraction)
 
     @override
     def step(

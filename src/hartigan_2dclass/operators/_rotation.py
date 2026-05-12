@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import lineax as lx
 from cryojax.jax_util import FloatLike, make_linear_operator, NDArrayLike
 from cryojax.ndimage import map_coordinates
+from jax.scipy.ndimage import map_coordinates as jax_map_coordinates
 from jaxtyping import Array, Complex, Float
 
 
@@ -114,7 +115,7 @@ class RotateFFT(AbstractRotate, strict=True):
         dtype,
         *,
         pixel_size: FloatLike = 1.0,
-        order: Literal[0, 1] = 1,
+        order: Literal[0, 1] = 0,
         mode: str = "fill",
         cval: float | complex = 0.0,
     ):
@@ -189,7 +190,6 @@ def _rotate_real_image(
     # Interpolate at new coordinates
     k_x, k_y = jnp.transpose(rotated_grid, axes=[2, 0, 1])
     rotated_image = map_coordinates(image, (k_y, k_x), order=order, mode=mode, cval=cval)
-
     return rotated_image
 
 
@@ -214,8 +214,11 @@ def _rotate_fft_image(
     # Interpolate at new coordinates
     logical_grid = _frequencies_to_indices(rotated_grid)
     k_x, k_y = jnp.transpose(logical_grid, axes=[2, 0, 1])
-    rotated_image_c = map_coordinates(
-        fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
+    # rotated_image_c = map_coordinates(
+    #     fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
+    # )
+    rotated_image_c = jax_map_coordinates(
+        fourier_image_c, (k_y, k_x), order=1, mode="wrap"
     )
     # Shift back and return
     rotated_image = jnp.fft.ifftshift(rotated_image_c, axes=shift_axes)

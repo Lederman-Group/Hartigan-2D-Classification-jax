@@ -1,10 +1,11 @@
 import cryojax.ndimage as cxim
 import equinox as eqx
+import jax.numpy as jnp
 import numpy as np
 from cryojax.jax_util import filter_bmap, NDArrayLike
 from cryojax.simulator import BasicImageConfig, ContrastTransferTheory
 from cryospax import RelionParticleDataset
-from jaxtyping import Array, Complex, Float
+from jaxtyping import Array, Float
 
 from hartigan_2dclass.operators import FourierMask
 
@@ -19,18 +20,29 @@ class DatasetPreprocessor(eqx.Module):
         self,
         relion_dataset: RelionParticleDataset,
         indices: NDArrayLike,
-        downsample_box_size: int,
+        downsample_box_size: int | None,
         *,
         n_images_in_parallel: int,
     ) -> Class2DData:
-        images_fft, ctfs, image_config = extract_downsampled_stack(
-            relion_dataset,
-            indices,
-            downsample_box_size,
-            n_images_in_parallel=n_images_in_parallel,
+        image_config = relion_dataset.parameter_file[0]["image_config"]
+        relion_stack = relion_dataset[np.asarray(indices).astype(int)]
+
+        images = jnp.asarray(relion_stack["images"])
+
+        if downsample_box_size is not None:
+            images, image_config = _downsample_images(
+                images,
+                image_config,
+                target_box_size=downsample_box_size,
+                n_images_in_parallel=n_images_in_parallel,
+            )
+        ctfs = _compute_ctf(
+            relion_stack["parameters"]["transfer_theory"],
+            image_config,
+            n_images_in_parallel,
         )
 
-        coordinate_grid = image_config.get_coordinate_grid(physical=True)
+        coordinate_grid = image_config.get_coordinate_grid(physical=False)
         mask = FourierMask(
             cxim.CircularCosineMask(
                 coordinate_grid,
@@ -39,8 +51,13 @@ class DatasetPreprocessor(eqx.Module):
             ).get()
         )
 
+        images_mean = jnp.mean(images, axis=(1, 2), keepdims=True)
+        images_std = jnp.std(images, axis=(1, 2), keepdims=True, ddof=1)
+        scale = jnp.where(images_std > 1e-4, 1.0 / images_std, 0.0)
+        images = (images - images_mean) * scale
+
         return Class2DData(
-            images_fft=images_fft,
+            images_fft=cxim.fftn(images, axes=(-2, -1)),
             ctfs=ctfs,
             image_config=image_config,
             mask=mask,
@@ -49,15 +66,17 @@ class DatasetPreprocessor(eqx.Module):
 
 @eqx.filter_vmap(in_axes=(0, None))
 def _downsample_image(
-    image_fft: Complex[Array, "y_dim x_dim"],
+    image: Float[Array, "y_dim x_dim"],
     ds_shape: tuple[int, int],
 ):
-    image_ds = cxim.fourier_crop_to_shape(image_fft, shape=ds_shape, preserve_mean=True)
+    image_ds = cxim.fourier_crop_to_shape(
+        image, shape=ds_shape, preserve_mean=True, outputs_real_space=True
+    )
     return image_ds
 
 
 def _downsample_images(
-    images_fft: Complex[Array, "n_images y_dim x_dim"],
+    images: Float[Array, "n_images y_dim x_dim"],
     image_config: BasicImageConfig,
     target_box_size: int,
     *,
@@ -76,7 +95,7 @@ def _downsample_images(
 
     return filter_bmap(
         lambda x: _downsample_image(x, new_shape),
-        xs=images_fft,
+        xs=images,
         batch_size=n_images_in_parallel,
     ), ds_image_config
 
@@ -107,26 +126,3 @@ def _compute_ctf(
         xs=transfer_theory,
         batch_size=n_images_in_parallel,
     )
-
-
-def extract_downsampled_stack(
-    relion_dataset: RelionParticleDataset,
-    indices: NDArrayLike,
-    downsample_box_size: int,
-    *,
-    n_images_in_parallel: int,
-):
-    image_config = relion_dataset.parameter_file[0]["image_config"]
-    relion_stack = relion_dataset[np.asarray(indices).astype(int)]
-
-    images_fft = cxim.fftn(relion_stack["images"], axes=(-2, -1))
-    images_fft, image_config = _downsample_images(
-        images_fft,
-        image_config,
-        target_box_size=downsample_box_size,
-        n_images_in_parallel=n_images_in_parallel,
-    )
-    ctfs = _compute_ctf(
-        relion_stack["parameters"]["transfer_theory"], image_config, n_images_in_parallel
-    )
-    return images_fft, ctfs, image_config

@@ -1,7 +1,6 @@
 from typing import Literal, TypedDict
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import jax.random as jr
 from cryojax.jax_util import filter_bmap, NDArrayLike
@@ -11,7 +10,6 @@ from jaxtyping import Array, Complex, Float, PRNGKeyArray
 
 from hartigan_2dclass.grid_search import FourierSpaceHierarchicaSE3CorrSearch
 from hartigan_2dclass.operators import (
-    FourierMask,
     LowpassFilter,
 )
 
@@ -19,6 +17,7 @@ from ._assignments import HartiganClassAssignment, LloydClassAssignment
 from ._averaging import Class2DAverage, Class2DAveraging
 from ._preprocessing import DatasetPreprocessor
 from ._utility_classes import Class2DCarry, Class2DData
+from ._utils import convert_class_averages_to_array
 
 
 DEFAULT_MASK_OPTIONS = dict(radius_fraction=0.5, rolloff_width=1.0)
@@ -55,6 +54,7 @@ class ComputeSettings(TypedDict):
 
 
 class Class2DToolbox(eqx.Module):
+    n_classes: int
     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch
     assignment_tool: _AssignmentTool
     averaging_tool: Class2DAveraging
@@ -75,6 +75,7 @@ class Class2DToolbox(eqx.Module):
         )
         compute_options = _dict_to_options(compute_options, DEFAULT_COMPUTE_OPTIONS)
 
+        self.n_classes = n_classes
         # tools
         self.assignment_tool = _AssignmentTool(
             lloyd=LloydClassAssignment(n_classes=n_classes),
@@ -106,7 +107,7 @@ class Class2DToolbox(eqx.Module):
         self,
         relion_dataset: RelionParticleDataset,
         indices: NDArrayLike,
-        downsample_box_size: int,
+        downsample_box_size: int | None,
     ) -> Class2DData:
         return self.dataset_preprocessor(
             relion_dataset=relion_dataset,
@@ -114,6 +115,43 @@ class Class2DToolbox(eqx.Module):
             downsample_box_size=downsample_box_size,
             n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
         )
+
+    def initialize_classes(
+        self,
+        key: PRNGKeyArray,
+        data: Class2DData,
+    ) -> tuple[Class2DCarry, LowpassFilter]:
+        frequency_grid = data.image_config.get_frequency_grid(physical=True, full=True)
+        lp_filter = LowpassFilter(
+            frequency_grid,
+            frequency_cutoff=1 / 60,  # 60A resolution cutoff
+            grid_spacing=data.image_config.pixel_size,
+        )
+
+        n_images = data.images_fft.shape[0]
+        rand_indices = jr.permutation(key, n_images)
+        random_assignments = jnp.arange(n_images) % self.n_classes
+        random_assignments = random_assignments[rand_indices]
+        zero_angles = jnp.zeros((n_images, self.n_classes), dtype=float)
+        zero_shifts = jnp.zeros((n_images, self.n_classes, 2), dtype=float)
+
+        carry = self.average(
+            data=data,
+            carry=Class2DCarry(
+                class_averages=Class2DAverage(
+                    lhs=jnp.zeros(
+                        (self.n_classes, *data.images_fft.shape[1:]), dtype=complex
+                    ),
+                    rhs=jnp.zeros(
+                        (self.n_classes, *data.images_fft.shape[1:]), dtype=complex
+                    ),
+                ),
+                angles=zero_angles,
+                shifts=zero_shifts,
+                assignments=random_assignments,
+            ),
+        )
+        return carry, lp_filter
 
     def assign(
         self,
@@ -132,8 +170,6 @@ class Class2DToolbox(eqx.Module):
             assignments = self.assignment_tool["lloyd"](
                 data=data,
                 carry=carry,
-                image_config=data.image_config,
-                mask=data.mask,
                 key=key,
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
@@ -147,8 +183,6 @@ class Class2DToolbox(eqx.Module):
             assignments = self.assignment_tool["hartigan"](
                 data=data,
                 carry=carry,
-                image_config=data.image_config,
-                mask=data.mask,
                 key=key,
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
@@ -185,8 +219,6 @@ class Class2DToolbox(eqx.Module):
                     shifts=carry.shifts[random_subset_idx],
                     assignments=carry.assignments[random_subset_idx],
                 ),
-                image_config=data.image_config,
-                mask=data.mask,
                 key=key_temp,
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
@@ -205,20 +237,8 @@ class Class2DToolbox(eqx.Module):
         return self.averaging_tool(
             data=data,
             carry=carry,
-            image_config=self.image_config,
             centers_rhs=centers_rhs,
             n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
-        )
-
-    def convert_class_averages_to_array(
-        self,
-        class_averages: Class2DAverage,
-        *,
-        mask: FourierMask | None = None,
-        lp_filter: LowpassFilter | None = None,
-    ) -> Complex[Array, "n_classes y_dim x_dim"]:
-        return _compute_class_averages(
-            class_averages, mask, self.image_config, lp_filter=lp_filter
         )
 
     def search_angles_and_shifts(
@@ -234,8 +254,8 @@ class Class2DToolbox(eqx.Module):
                 "is not implemented yet."
             )
 
-        class_averages_as_array = self.convert_class_averages_to_array(
-            carry.class_averages
+        class_averages_as_array = convert_class_averages_to_array(
+            carry.class_averages, mask=data.mask
         )
         angles, shifts = search_angles_and_shifts_all_images(
             images_fft=data.images_fft,
@@ -260,31 +280,6 @@ def _dict_to_options(d: dict | None, default_options: dict) -> dict:
     if d is not None:
         options.update(d)
     return options
-
-
-def _safe_divide(
-    numerator: Complex[Array, "y_dim x_dim"], denominator: Complex[Array, "y_dim x_dim"]
-) -> Complex[Array, "y_dim x_dim"]:
-    return jax.lax.cond(
-        jnp.isclose(denominator, 0.0).all(),
-        lambda: jnp.zeros_like(numerator),
-        lambda: numerator / (denominator + 1e-6),
-    )
-
-
-@eqx.filter_jit
-@eqx.filter_vmap(in_axes=(0, None, None))
-def _compute_class_averages(
-    class_average: Class2DAverage,
-    mask: FourierMask | None,
-    lp_filter: LowpassFilter | None,
-) -> Complex[Array, "y_dim x_dim"]:
-    class_average_array = _safe_divide(class_average.rhs, class_average.lhs)
-    if lp_filter is not None:
-        class_average_array = lp_filter(class_average_array)
-    if mask is not None:
-        class_average_array = mask(class_average_array)
-    return class_average_array
 
 
 @eqx.filter_vmap(in_axes=(None, None, 0, None, None, None, None))

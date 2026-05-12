@@ -11,10 +11,11 @@ from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
 from .._averaging import Class2DAverage
 from .._utility_classes import Class2DCarry, Class2DData
+from .._utils import convert_class_averages_to_array
 from .base_assignment import BaseClassAssignment
 
 
-class HartiganClassAssignment(BaseClassAssignment, stric=True):
+class HartiganClassAssignment(BaseClassAssignment):
     """Class for assigning clusters in K-means clustering using Hartigan's algorithm."""
 
     n_classes: int
@@ -24,8 +25,6 @@ class HartiganClassAssignment(BaseClassAssignment, stric=True):
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        image_config: BasicImageConfig,
-        mask: FourierMask,
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
@@ -35,13 +34,13 @@ class HartiganClassAssignment(BaseClassAssignment, stric=True):
         return _compute_assignments_bhartigan(
             images_fft=data.images_fft,
             ctfs=data.ctfs,
-            angles=data.angles,
-            shifts=data.shifts,
+            angles=carry.angles,
+            shifts=carry.shifts,
             class_averages=carry.class_averages,
             n_classes=self.n_classes,
             assignments=carry.assignments,
-            image_config=image_config,
-            mask=mask,
+            image_config=data.image_config,
+            mask=data.mask,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
         )
@@ -93,23 +92,19 @@ def _compute_hartigan_score(
     )
 
     rotation_op = RotateFFT(angle, frequency_grid, dtype=image_fft.dtype)
-
-    class_average_as_array = class_average.get(
-        image_config=image_config,
-        mask=mask,
-        centers_image=False,
-        filter=None,
+    class_average_as_array = convert_class_averages_to_array(
+        class_average, mask=mask, lp_filter=None
     )
 
-    pert_class_average = Class2DAverage(
-        lhs=class_average.lhs + sign * adj_ctf2,
-        rhs=class_average.rhs
-        + sign * _apply_adj_mv_rotation_and_shift(ctf * image_fft, rotation_op, shift_op),
-    ).get(
-        image_config=image_config,
+    pert_class_average = convert_class_averages_to_array(
+        Class2DAverage(
+            lhs=class_average.lhs + sign * adj_ctf2,
+            rhs=class_average.rhs
+            + sign
+            * _apply_adj_mv_rotation_and_shift(ctf * image_fft, rotation_op, shift_op),
+        ),
         mask=mask,
-        centers_image=False,
-        filter=None,
+        lp_filter=None,
     )
 
     perturbation_norm = jnp.sum(
