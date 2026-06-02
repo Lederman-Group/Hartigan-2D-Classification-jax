@@ -1,6 +1,7 @@
 import jax.numpy as jnp
 import numpy as np
 from cryospax import RelionParticleDataset
+from jaxtyping import Array, Float
 from tqdm import tqdm
 
 from ._averaging import Class2DAverage
@@ -14,6 +15,7 @@ def compute_final_classes(
     carry: Class2DCarry,
     toolbox: Class2DToolbox,
     downsample_box_size: int | None = None,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
 ) -> Class2DCarry:
     n_images = len(relion_dataset)
     n_classes = toolbox.n_classes
@@ -36,6 +38,7 @@ def compute_final_classes(
             relion_dataset=relion_dataset,
             indices=batch_indices,
             downsample_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
         )
 
         carry_batch = toolbox.search_angles_and_shifts(

@@ -1,4 +1,5 @@
 import abc
+from typing import Any
 
 import equinox as eqx
 from jaxtyping import Array, Int, PRNGKeyArray
@@ -16,6 +17,7 @@ class BaseClassAssignment(eqx.Module, strict=True):
         self,
         data: Class2DData,
         carry: Class2DCarry,
+        rotation_options: dict[str, Any],
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,

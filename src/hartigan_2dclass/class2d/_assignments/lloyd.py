@@ -1,3 +1,4 @@
+from typing import Any
 from typing_extensions import override
 
 import equinox as eqx
@@ -24,6 +25,7 @@ class LloydClassAssignment(BaseClassAssignment):
         self,
         data: Class2DData,
         carry: Class2DCarry,
+        rotation_options: dict[str, Any],
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
@@ -41,6 +43,7 @@ class LloydClassAssignment(BaseClassAssignment):
             class_averages=class_averages_as_array,
             image_config=data.image_config,
             mask=data.mask,
+            rotation_options=rotation_options,
             key=key,
             uncertainty=uncertainty,
             n_images_in_parallel=n_images_in_parallel,
@@ -48,7 +51,7 @@ class LloydClassAssignment(BaseClassAssignment):
         )
 
 
-@eqx.filter_vmap(in_axes=(None, None, 0, 0, 0, None, None))
+@eqx.filter_vmap(in_axes=(None, None, 0, 0, 0, None, None, None))
 def _compute_distance(
     image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
@@ -57,22 +60,38 @@ def _compute_distance(
     class_avg: Complex[Array, "y_dim x_dim"],
     image_config: BasicImageConfig,
     mask: FourierMask,
+    rotation_options: dict[str, Any],
 ) -> Float[Array, ""]:
-    frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+    frequency_grid = image_config.get_frequency_grid(
+        physical=False, full=True, padding=False
+    )
 
     rotation_op = RotateFFT(
-        rotation_angle=angle, frequency_grid=frequency_grid, dtype=class_avg.dtype
+        rotation_angle=angle,
+        frequency_grid=frequency_grid,
+        dtype=class_avg.dtype,
+        **rotation_options,
     )
-    shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
+    shift_op = PhaseShiftFFT(
+        offset=shift, frequency_grid=frequency_grid / image_config.pixel_size
+    )
+    # mask_fft_corners = jnp.fft.fftshift(mask.array)
 
+    # transf_class_avg = cxim.fftn(
+    #     cxim.pad_to_shape(cxim.ifftn(class_avg), shape=image_config.padded_shape),
+    # )
+    # transf_class_avg = rotation_op.mv(transf_class_avg)
     transf_class_avg = rotation_op.mv(class_avg)
-    transf_class_avg = mask(transf_class_avg)
-    transf_class_avg = ctf * shift_op.mv(transf_class_avg)
-    diff = mask(image_fft - transf_class_avg)
+    transf_class_avg = shift_op.mv(transf_class_avg)
+    # transf_class_avg = cxim.fftn(
+    #     cxim.crop_to_shape(cxim.ifftn(transf_class_avg), shape=image_config.shape)
+    # )
+    # diff = mask_fft_corners * (image_fft - transf_class_avg)
+    diff = image_fft - ctf * transf_class_avg
     return jnp.sum((diff * jnp.conj(diff)).real)
 
 
-@eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, None))
+@eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, None, None))
 def _compute_distance_batch_class(
     image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
@@ -81,6 +100,7 @@ def _compute_distance_batch_class(
     class_averages: Complex[Array, "n_classes y_dim x_dim"],
     image_config: BasicImageConfig,
     mask: FourierMask,
+    rotation_options: dict[str, Any],
     n_classes_in_parallel: int,
 ) -> Float[Array, " n_classes"]:
     return filter_bmap(
@@ -92,6 +112,7 @@ def _compute_distance_batch_class(
             x[2],
             image_config,
             mask,
+            rotation_options,
         ),
         xs=(angles, shifts, class_averages),
         batch_size=n_classes_in_parallel,
@@ -107,6 +128,7 @@ def _compute_lloyd_assignments(
     class_averages: Complex[Array, "n_classes y_dim x_dim"],
     image_config: BasicImageConfig,
     mask: FourierMask,
+    rotation_options: dict[str, Any],
     *,
     key: PRNGKeyArray | None = None,
     uncertainty: float = 0.0,
@@ -122,6 +144,7 @@ def _compute_lloyd_assignments(
             class_averages,
             image_config,
             mask,
+            rotation_options,
             n_classes_in_parallel,
         ),
         xs=(images_fft, ctfs, angles, shifts),

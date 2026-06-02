@@ -1,3 +1,4 @@
+from typing import Any
 from typing_extensions import override
 
 import equinox as eqx
@@ -25,6 +26,7 @@ class HartiganClassAssignment(BaseClassAssignment):
         self,
         data: Class2DData,
         carry: Class2DCarry,
+        rotation_options: dict[str, Any],
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
@@ -41,6 +43,7 @@ class HartiganClassAssignment(BaseClassAssignment):
             assignments=carry.assignments,
             image_config=data.image_config,
             mask=data.mask,
+            rotation_options=rotation_options,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
         )
@@ -50,18 +53,28 @@ def _apply_mv_rotation_and_shift(
     image_fft: Complex[Array, "y_dim x_dim"],
     rotation_op: RotateFFT,
     shift_op: PhaseShiftFFT,
+    # padded_shape: tuple[int, int],
 ) -> Complex[Array, "y_dim x_dim"]:
+    # shape = image_fft.shape
+    # transf_image = cxim.fftn(cxim.pad_to_shape(cxim.ifftn(image_fft), padded_shape))
+    # transf_image = shift_op.mv(rotation_op.mv(transf_image))
+    # transf_image = cxim.fftn(cxim.crop_to_shape(cxim.ifftn(transf_image), shape=shape))
+    # return transf_image
     return shift_op.mv(rotation_op.mv(image_fft))
-    # return rotation_op.mv(image)
 
 
 def _apply_adj_mv_rotation_and_shift(
     image_fft: Complex[Array, "y_dim x_dim"],
     rotation_op: RotateFFT,
     shift_op: PhaseShiftFFT,
+    # padded_shape: tuple[int, int],
 ) -> Complex[Array, "y_dim x_dim"]:
+    # shape = image_fft.shape
+    # transf_image = cxim.fftn(cxim.pad_to_shape(cxim.ifftn(image_fft), padded_shape))
+    # transf_image = rotation_op.adj_mv(shift_op.adj_mv(transf_image))
+    # transf_image = cxim.fftn(cxim.crop_to_shape(cxim.ifftn(transf_image), shape=shape))
+    # return transf_image
     return rotation_op.adj_mv(shift_op.adj_mv(image_fft))
-    # return rotation_op.adj_mv(image_fft)
 
 
 #### Assignment utils ####
@@ -75,6 +88,7 @@ def _compute_hartigan_score(
     assignment: Int[Array, ""],
     image_config: BasicImageConfig,
     mask: FourierMask,
+    rotation_options: dict[str, Any],
 ) -> Float[Array, ""]:
     sign = jax.lax.cond(
         class_idx != assignment,
@@ -83,15 +97,31 @@ def _compute_hartigan_score(
         operand=None,
     )
 
-    frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
-    shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
-
-    abs_ctf2 = jnp.abs(ctf) ** 2
-    adj_ctf2 = RotateFFT(angle, frequency_grid, dtype=abs_ctf2.dtype).adj_mv(
-        abs_ctf2,
+    frequency_grid = image_config.get_frequency_grid(
+        physical=False, full=True, padding=False
+    )
+    shift_op = PhaseShiftFFT(
+        offset=shift, frequency_grid=frequency_grid / image_config.pixel_size
     )
 
-    rotation_op = RotateFFT(angle, frequency_grid, dtype=image_fft.dtype)
+    abs_ctf2 = jnp.abs(ctf) ** 2
+    # abs_ctf2 = cxim.ifftn(
+    #     cxim.pad_to_shape(cxim.ifftn(abs_ctf2), image_config.padded_shape)
+    # )
+    adj_ctf2 = RotateFFT(
+        angle, frequency_grid, dtype=abs_ctf2.dtype, **rotation_options
+    ).adj_mv(
+        abs_ctf2,
+    )
+    # adj_ctf2 = cxim.fftn(
+    #     cxim.crop_to_shape(cxim.ifftn(adj_ctf2), shape=image_config.shape)
+    # )
+
+    # mask_fft_corners = jnp.fft.fftshift(mask.array)
+
+    rotation_op = RotateFFT(
+        angle, frequency_grid, dtype=image_fft.dtype, **rotation_options
+    )
     class_average_as_array = convert_class_averages_to_array(
         class_average, mask=mask, lp_filter=None
     )
@@ -101,7 +131,11 @@ def _compute_hartigan_score(
             lhs=class_average.lhs + sign * adj_ctf2,
             rhs=class_average.rhs
             + sign
-            * _apply_adj_mv_rotation_and_shift(ctf * image_fft, rotation_op, shift_op),
+            * _apply_adj_mv_rotation_and_shift(
+                ctf * image_fft,
+                rotation_op,
+                shift_op,  # , image_config.padded_shape
+            ),
         ),
         mask=mask,
         lp_filter=None,
@@ -110,20 +144,22 @@ def _compute_hartigan_score(
     perturbation_norm = jnp.sum(
         jnp.abs(
             jnp.sqrt(class_average.lhs) * (class_average_as_array - pert_class_average)
-        )
-        ** 2,
+        ),
+        # * mask_fft_corners**2,
         axis=(-2, -1),
     )
 
     distance_to_perturbed = jnp.sum(
         jnp.abs(
             image_fft
-            - mask(
-                ctf
-                * _apply_mv_rotation_and_shift(pert_class_average, rotation_op, shift_op)
+            - ctf
+            * _apply_mv_rotation_and_shift(
+                pert_class_average,
+                rotation_op,
+                shift_op,  # , image_config.padded_shape
             )
-        )
-        ** 2,
+        ),
+        # * mask_fft_corners**2,
         axis=(-2, -1),
     )
 
@@ -137,7 +173,7 @@ def _compute_hartigan_score(
     return hartigan_score
 
 
-@eqx.filter_vmap(in_axes=(None, None, 0, 0, 0, 0, 0, None, None, None))
+@eqx.filter_vmap(in_axes=(None, None, 0, 0, 0, 0, 0, None, None, None, None))
 def _compute_hartigan_score_per_centroid(
     image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
@@ -149,6 +185,7 @@ def _compute_hartigan_score_per_centroid(
     assignment: Int[Array, ""],
     image_config: BasicImageConfig,
     mask: FourierMask,
+    rotation_options: dict[str, Any],
 ) -> Float[Array, ""]:
     return jax.lax.cond(
         jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
@@ -163,12 +200,13 @@ def _compute_hartigan_score_per_centroid(
             assignment,
             image_config,
             mask,
+            rotation_options,
         ),
         operand=None,
     )
 
 
-@eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, 0, None, None, None))
+@eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, 0, None, None, None, None))
 def _compute_hartigan_score_per_image(
     image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
@@ -180,6 +218,7 @@ def _compute_hartigan_score_per_image(
     assignment: Int[Array, ""],
     image_config: BasicImageConfig,
     mask: FourierMask,
+    rotation_options: dict[str, Any],
     n_classes_in_parallel: int,
 ) -> Float[Array, " n_classes"]:
     return filter_bmap(
@@ -194,6 +233,7 @@ def _compute_hartigan_score_per_image(
             assignment,
             image_config,
             mask,
+            rotation_options,
         ),
         xs=(
             angles,
@@ -217,6 +257,7 @@ def _compute_assignments_bhartigan(
     assignments: Int[Array, " n_images"],
     image_config: BasicImageConfig,
     mask: FourierMask,
+    rotation_options: dict[str, Any],
     n_images_in_parallel: int,
     n_classes_in_parallel: int,
 ) -> Float[Array, " n_images"]:
@@ -233,6 +274,7 @@ def _compute_assignments_bhartigan(
             x[4],
             image_config,
             mask,
+            rotation_options,
             n_classes_in_parallel,
         ),
         xs=(images_fft, ctfs, angles, shifts, assignments),

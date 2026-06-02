@@ -1,4 +1,5 @@
 from ._filters import (
+    BandpassFilter as BandpassFilter,
     LowpassFilter as LowpassFilter,
 )
 from ._inplane_shift import (

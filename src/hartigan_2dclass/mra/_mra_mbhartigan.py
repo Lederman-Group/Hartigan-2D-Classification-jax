@@ -15,9 +15,9 @@ from ._init_strategies import initialize_classes
 from ._mra_hartigan import (
     _compute_class_averages,
     _compute_final_classes,
-    _plot_class_averages,
     _search_angles_and_shifts_all_images,
     HartiganClusterAssigner,
+    plot_class_averages,
 )
 from ._mra_lloyd import LloydClusterAssigner
 
@@ -164,7 +164,7 @@ def _run_mra_mb_hartigan_kmeans(
     class_avgs_as_array = _compute_class_averages(
         class_avgs, mask_operator, image_config, True, lp_filter
     )
-    _plot_class_averages(class_avgs_as_array, "mbhart_init_class_averages.png")
+    plot_class_averages(class_avgs_as_array, "mbhart_init_class_averages.png")
 
     # centroids = kmeans_averaging.mask_operator(centroids)
     angles, shifts = _search_angles_and_shifts_all_images(
@@ -202,7 +202,7 @@ def _run_mra_mb_hartigan_kmeans(
             assignments,
             n_images_in_parallel=n_images_in_parallel,
         )
-        _plot_class_averages(
+        plot_class_averages(
             _compute_class_averages(class_avgs, mask_operator, image_config, False, None),
             f"mbhart_it{i}_class_averages.png",
         )

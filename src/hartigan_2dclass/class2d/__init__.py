@@ -11,4 +11,12 @@ from ._class2d_lloyd import (
     Lloyd2DClass as Lloyd2DClass,
 )
 from ._class2d_mbhartigan import MBHartigan2DClass as MBHartigan2DClass
+from ._diagnostic_utils import plot_class_averages as plot_class_averages
+from ._preprocessing import DatasetPreprocessor as DatasetPreprocessor
 from ._toolbox import Class2DToolbox as Class2DToolbox
+from ._utility_classes import (
+    Class2DAverage as Class2DAverage,
+    Class2DCarry as Class2DCarry,
+    Class2DData as Class2DData,
+)
+from ._utils import convert_class_averages_to_array as convert_class_averages_to_array

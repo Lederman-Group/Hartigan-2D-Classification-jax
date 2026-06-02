@@ -6,8 +6,9 @@ import equinox as eqx
 import jax.numpy as jnp
 import lineax as lx
 from cryojax.jax_util import FloatLike, make_linear_operator, NDArrayLike
-from cryojax.ndimage import map_coordinates
-from jax.scipy.ndimage import map_coordinates as jax_map_coordinates
+
+# from cryojax.ndimage import map_coordinates
+from jax.scipy.ndimage import map_coordinates  # as jax_map_coordinates
 from jaxtyping import Array, Complex, Float
 
 
@@ -42,7 +43,7 @@ class Rotate(AbstractRotate, strict=True):
         *,
         pixel_size: FloatLike = 1.0,
         order: Literal[0, 1] = 0,
-        mode: str = "fill",
+        mode: Literal["constant", "nearest", "wrap", "reflect", "mirror"] = "constant",
         cval: float | complex = 0.0,
     ):
         """
@@ -116,7 +117,7 @@ class RotateFFT(AbstractRotate, strict=True):
         *,
         pixel_size: FloatLike = 1.0,
         order: Literal[0, 1] = 0,
-        mode: str = "fill",
+        mode: Literal["constant", "nearest", "wrap", "reflect", "mirror"] = "wrap",
         cval: float | complex = 0.0,
     ):
         """
@@ -178,9 +179,9 @@ def _rotate_real_image(
     image: Float[Array, "y_dim x_dim"],
     rotation_angle: FloatLike,
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
-    order: Literal[0, 1] = 0,
-    mode: str = "fill",
-    cval: float | complex = 0.0,
+    order: Literal[0, 1],
+    mode: Literal["constant", "nearest", "wrap", "reflect", "mirror"],
+    cval: float | complex,
 ) -> Float[Array, "y_dim x_dim"]:
     # Rotate the grid
     rotation_matrix = _get_rotation_matrix(rotation_angle)
@@ -197,9 +198,9 @@ def _rotate_fft_image(
     fft_image: Complex[Array, "y_dim x_dim"],
     rotation_angle: FloatLike,
     frequency_grid: Float[Array, "y_dim x_dim 2"],
-    order: Literal[0, 1] = 0,
-    mode: str = "fill",
-    cval: float | complex = 0.0,
+    order: Literal[0, 1],
+    mode: Literal["constant", "nearest", "wrap", "reflect", "mirror"],
+    cval: float | complex,
 ) -> Complex[Array, "y_dim x_dim"]:
     shift_axes = (0, 1)
 
@@ -217,8 +218,8 @@ def _rotate_fft_image(
     # rotated_image_c = map_coordinates(
     #     fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
     # )
-    rotated_image_c = jax_map_coordinates(
-        fourier_image_c, (k_y, k_x), order=1, mode="wrap"
+    rotated_image_c = map_coordinates(
+        fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
     )
     # Shift back and return
     rotated_image = jnp.fft.ifftshift(rotated_image_c, axes=shift_axes)

@@ -1,9 +1,12 @@
+from typing import Any
+
 import cryojax.ndimage as cxim
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
-from jaxtyping import Array, Complex, Float
+from cryojax.simulator import BasicImageConfig
+from jaxtyping import Array, Complex, Float, Int
 
 from hartigan_2dclass.operators import PhaseShiftFFT, RotateFFT
 
@@ -33,12 +36,11 @@ class Class2DAveraging(eqx.Module):
         self,
         data: Class2DData,
         carry: Class2DCarry,
+        rotation_options: dict[str, Any],
         *,
         centers_rhs: bool = False,
         n_images_in_parallel: int = 1,
     ) -> Class2DCarry:
-        frequency_grid = data.image_config.get_frequency_grid(full=True, physical=False)
-
         assigned_angles = carry.angles[
             jnp.arange(data.images_fft.shape[0]), carry.assignments
         ]
@@ -51,7 +53,8 @@ class Class2DAveraging(eqx.Module):
             data.ctfs * data.images_fft,
             assigned_angles,
             assigned_shifts,
-            frequency_grid,
+            data.image_config,
+            rotation_options=rotation_options,
             n_images_in_parallel=n_images_in_parallel,
         )
 
@@ -59,7 +62,8 @@ class Class2DAveraging(eqx.Module):
         adj_ctfs2 = _adj_rotate_image_batch(
             jnp.abs(data.ctfs) ** 2,
             assigned_angles,
-            frequency_grid,
+            data.image_config,
+            rotation_options=rotation_options,
             n_images_in_parallel=n_images_in_parallel,
         )
 
@@ -87,18 +91,39 @@ class Class2DAveraging(eqx.Module):
         )
 
 
-@eqx.filter_vmap(in_axes=(0, 0, 0, None))
+@eqx.filter_vmap(in_axes=(0, 0, 0, None, None))
 def _adj_rotate_and_translate_image(
     image_fft: Complex[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
     shift: Float[Array, "2"],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
+    image_config: BasicImageConfig,
+    rotation_options: dict[str, Any],
 ) -> Complex[Array, "y_dim x_dim"]:
-    shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
+    frequency_grid = image_config.get_frequency_grid(
+        physical=False, padding=False, full=True
+    )
+
+    shift_op = PhaseShiftFFT(
+        offset=shift, frequency_grid=frequency_grid / image_config.pixel_size
+    )
+    # transf_image = cxim.fftn(
+    #     cxim.pad_to_shape(cxim.ifftn(image_fft), image_config.padded_shape)
+    # )
+    # transf_image = shift_op.adj_mv(transf_image)
     transf_image = shift_op.adj_mv(image_fft)
 
-    rotation_op = RotateFFT(angle, frequency_grid, dtype=transf_image.dtype)
+    rotation_op = RotateFFT(
+        angle,
+        frequency_grid,
+        dtype=transf_image.dtype,
+        mode=rotation_options["mode"],
+        order=rotation_options["order"],
+        cval=rotation_options["cval"],
+    )
     transf_image = rotation_op.adj_mv(transf_image)
+    # transf_image = cxim.ifftn(
+    #     cxim.crop_to_shape(cxim.fftn(transf_image), shape=image_config.shape)
+    # )
 
     return transf_image
 
@@ -107,24 +132,46 @@ def _adj_rotate_and_translate_image_batch(
     images_fft: Complex[Array, "n_images y_dim x_dim"],
     angles: Float[Array, " n_images"],
     shifts: Float[Array, "n_images 2"],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
+    image_config: BasicImageConfig,
     n_images_in_parallel: int,
+    rotation_options: dict[str, Any],
 ) -> Complex[Array, "n_images y_dim x_dim"]:
     return filter_bmap(
-        lambda x: _adj_rotate_and_translate_image(x[0], x[1], x[2], frequency_grid),
+        lambda x: _adj_rotate_and_translate_image(
+            x[0], x[1], x[2], image_config, rotation_options
+        ),
         (images_fft, angles, shifts),
         batch_size=n_images_in_parallel,
     )
 
 
-@eqx.filter_vmap(in_axes=(0, 0, None))
+@eqx.filter_vmap(in_axes=(0, 0, None, None))
 def _adj_rotate_image(
     image_fft: Complex[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
+    image_config: BasicImageConfig,
+    rotation_options: dict[str, Any],
 ) -> Complex[Array, "y_dim x_dim"]:
-    rotation_op = RotateFFT(angle, frequency_grid, dtype=image_fft.dtype)
+    frequency_grid = image_config.get_frequency_grid(
+        physical=False, padding=False, full=True
+    )
+    # transf_image = cxim.fftn(
+    #     cxim.pad_to_shape(cxim.ifftn(image_fft), image_config.padded_shape)
+    # )
+    rotation_op = RotateFFT(
+        angle,
+        frequency_grid,
+        # dtype=transf_image.dtype,
+        dtype=image_fft.dtype,
+        mode=rotation_options["mode"],
+        order=rotation_options["order"],
+        cval=rotation_options["cval"],
+    )
+    # transf_image = rotation_op.adj_mv(transf_image)
     transf_image = rotation_op.adj_mv(image_fft)
+    # transf_image = cxim.ifftn(
+    #     cxim.crop_to_shape(cxim.fftn(transf_image), shape=image_config.shape)
+    # )
 
     return transf_image
 
@@ -132,11 +179,12 @@ def _adj_rotate_image(
 def _adj_rotate_image_batch(
     images_fft: Complex[Array, "n_images y_dim x_dim"],
     angles: Float[Array, " n_images"],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
+    image_config: BasicImageConfig,
     n_images_in_parallel: int,
+    rotation_options: dict[str, Any],
 ) -> Complex[Array, "n_images y_dim x_dim"]:
     return filter_bmap(
-        lambda x: _adj_rotate_image(x[0], x[1], frequency_grid),
+        lambda x: _adj_rotate_image(x[0], x[1], image_config, rotation_options),
         (images_fft, angles),
         batch_size=n_images_in_parallel,
     )
@@ -145,7 +193,12 @@ def _adj_rotate_image_batch(
 @eqx.filter_jit
 @eqx.filter_vmap(in_axes=(None, None, None, 0, None, None), out_axes=(0, 0))
 def _compute_class_avg(
-    adj_images, assignments, adj_ctfs2, cluster_idx, image_config, centers_rhs
+    adj_images: Complex[Array, "n_images y_dim x_dim"],
+    assignments: Int[Array, " n_images"],
+    adj_ctfs2: Complex[Array, "n_images y_dim x_dim"],
+    cluster_idx: Int[Array, ""],
+    image_config: BasicImageConfig,
+    centers_rhs: bool,
 ) -> tuple[Class2DAverage, Float[Array, "2"]]:
     def _masked_sum_reduce():
         where_cluster = jnp.where(cluster_mask, True, False)[:, None, None]
@@ -173,7 +226,6 @@ def _compute_class_avg(
     )
 
     coordinate_grid = image_config.get_coordinate_grid(physical=False)
-    frequency_grid = image_config.get_frequency_grid(full=True, physical=False)
 
     class_avg = _safe_divide(class_avg_rhs, class_avg_lhs)
 
@@ -182,7 +234,7 @@ def _compute_class_avg(
         class_avg_rhs = _center_image(
             class_avg_rhs,
             center_of_mass=com,
-            frequency_grid=frequency_grid,
+            image_config=image_config,
         )
 
     else:
@@ -201,21 +253,44 @@ def _safe_divide(
     )
 
 
+# def _compute_image_com(
+#     image_fft: Complex[Array, "y_dim x_dim"],
+#     coordinate_grid: Float[Array, "y_dim x_dim 2"],
+# ) -> Float[Array, "2"]:
+#     image = -cxim.ifftn(image_fft).real
+#     image = jnp.maximum(image, -0.3 * image.max())
+#     weights = jnp.maximum(image, 0.0)
+
+#     # weights = (image * jnp.conj(image)).real
+
+#     total_weight = weights.sum()
+#     safe_weight = jnp.where(total_weight > 1e-8, total_weight, 1.0)
+
+#     x_center = (weights * coordinate_grid[..., 0]).sum() / safe_weight
+#     y_center = (weights * coordinate_grid[..., 1]).sum() / safe_weight
+
+#     return jnp.array([x_center, y_center])
+
+
 def _compute_image_com(
     image_fft: Complex[Array, "y_dim x_dim"],
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
 ) -> Float[Array, "2"]:
-    image = -cxim.ifftn(image_fft).real
-    image = jnp.maximum(image, -0.3 * image.max())
-    weights = jnp.maximum(image, 0.0)
+    # image = -cxim.ifftn(image_fft).real
+    # image = jnp.maximum(image, -0.3 * image.max())
+    # weights = jnp.maximum(image, 0.0)
+
+    image = cxim.ifftn(image_fft)
+    weights = jnp.abs(image)
+    weights_mask = jnp.where(weights < 0.2 * weights.max(), 0.0, 1.0)
+    weights = weights * weights_mask
 
     # weights = (image * jnp.conj(image)).real
 
-    total_weight = weights.sum()
-    safe_weight = jnp.where(total_weight > 1e-8, total_weight, 1.0)
+    mass = weights.sum() + 1e-8
 
-    x_center = (weights * coordinate_grid[..., 0]).sum() / safe_weight
-    y_center = (weights * coordinate_grid[..., 1]).sum() / safe_weight
+    x_center = (weights * coordinate_grid[..., 0]).sum() / mass
+    y_center = (weights * coordinate_grid[..., 1]).sum() / mass
 
     return jnp.array([x_center, y_center])
 
@@ -224,10 +299,18 @@ def _compute_image_com(
 def _center_image(
     image_fft: Complex[Array, "y_dim x_dim"],
     center_of_mass: Float[Array, "2"],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
+    image_config: BasicImageConfig,
 ) -> Complex[Array, "y_dim x_dim"]:
-    x_center = center_of_mass[0]
-    y_center = center_of_mass[1]
-
-    shift_op = PhaseShiftFFT(jnp.array([-x_center, -y_center]), frequency_grid)
-    return shift_op.mv(image_fft)
+    frequency_grid = image_config.get_frequency_grid(
+        physical=True, padding=False, full=True
+    )
+    shift_op = PhaseShiftFFT(center_of_mass, frequency_grid)
+    # transf_image = cxim.fftn(
+    #     cxim.pad_to_shape(cxim.ifftn(image_fft), image_config.padded_shape)
+    # )
+    # transf_image = shift_op.adj_mv(transf_image)
+    transf_image = shift_op.adj_mv(image_fft)
+    # transf_image = cxim.ifftn(
+    # cxim.crop_to_shape(transf_image, shape=image_config.shape)
+    # )
+    return transf_image

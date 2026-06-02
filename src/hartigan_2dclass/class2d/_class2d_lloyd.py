@@ -8,12 +8,12 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 from cryospax import RelionParticleDataset
-from jaxtyping import PRNGKeyArray
+from jaxtyping import Array, Float, PRNGKeyArray
 from tqdm import tqdm
 
 from ._base_classes import Class2DSolution
 from ._compute_final_classes import compute_final_classes
-from ._diagnostic_utils import _plot_class_averages
+from ._diagnostic_utils import plot_class_averages
 from ._toolbox import Class2DToolbox
 from ._utility_classes import Class2DCarry, Class2DData
 from ._utils import convert_class_averages_to_array
@@ -39,6 +39,7 @@ class Lloyd2DClass(eqx.Module):
         key: PRNGKeyArray,
         relion_dataset: RelionParticleDataset,
         downsample_box_size: int | None,
+        whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
         *,
         diagnostic_output_dir: str | None = None,
     ) -> Class2DSolution:
@@ -65,10 +66,18 @@ class Lloyd2DClass(eqx.Module):
         else:
             images_subset_idx = np.arange(n_images)
 
+        if whitening_filter is None:
+            whitening_filter = self.toolbox.compute_whitening_filter(
+                relion_dataset=relion_dataset,
+                downsample_box_size=downsample_box_size,
+                n_images_in_parallel=2000,
+            )
+
         class2d_data = self.toolbox.extract_data(
             relion_dataset=relion_dataset,
             indices=images_subset_idx,
             downsample_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
         )
 
         print("Running Lloyd's algorithm for 2D classification...")
@@ -86,6 +95,7 @@ class Lloyd2DClass(eqx.Module):
             carry=phase1_carry,
             toolbox=self.toolbox,
             downsample_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
         )
 
         class_averages_fft = convert_class_averages_to_array(
@@ -96,15 +106,17 @@ class Lloyd2DClass(eqx.Module):
         class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
 
         if diagnostic_output_dir is not None:
-            _plot_class_averages(
+            plot_class_averages(
                 class_averages,
                 phase2_carry.assignments,
                 os.path.join(diagnostic_output_dir, "final_class_averages.png"),
                 is_fft=False,
+                padding_factor=self.toolbox.dataset_preprocessor.padding_factor,
             )
             jnp.savez(
                 os.path.join(diagnostic_output_dir, "final_solution.npz"),
-                class_averages=class_averages_fft,
+                class_averages_rhs=phase2_carry.class_averages.rhs,
+                class_averages_lhs=phase2_carry.class_averages.lhs,
                 assignments=phase2_carry.assignments,
                 angles=phase2_carry.angles,
                 shifts=phase2_carry.shifts,
@@ -141,10 +153,11 @@ def _run_2dclass_lloyd_kmeans(
             mask=data.mask,
             lp_filter=lp_filter,
         )
-        _plot_class_averages(
+        plot_class_averages(
             class_avgs_as_array,
             carry.assignments,
             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+            padding_factor=toolbox.dataset_preprocessor.padding_factor,
         )
 
     print("Estimating angles for initial classes")
@@ -167,6 +180,8 @@ def _run_2dclass_lloyd_kmeans(
         carry = toolbox.average(
             data=data,
             carry=carry,
+            # centers_rhs=True if toolbox.estimates_shifts else False,
+            # centers_rhs=False,
             centers_rhs=True,
         )
 
@@ -186,10 +201,11 @@ def _run_2dclass_lloyd_kmeans(
             class_avgs_as_array = convert_class_averages_to_array(
                 carry.class_averages, mask=data.mask
             )
-            _plot_class_averages(
+            plot_class_averages(
                 class_avgs_as_array,
                 carry.assignments,
                 os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
+                padding_factor=toolbox.dataset_preprocessor.padding_factor,
             )
             # save all quantities
             jnp.savez(

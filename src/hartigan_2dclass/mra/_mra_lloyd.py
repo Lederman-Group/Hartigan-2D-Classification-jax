@@ -254,7 +254,7 @@ def _compute_class_averages(
     )
 
 
-def _plot_class_averages(class_averages_as_array, filename):
+def plot_class_averages(class_averages_as_array, filename):
     n_classes = class_averages_as_array.shape[0]
     fig, ax = plt.subplots(1, n_classes, figsize=(n_classes * 3, 3))
     for i in range(n_classes):
@@ -299,7 +299,7 @@ def _run_mra_lloyd_kmeans(
     )
     # class_avgs = lloyd_assigner.mask_operator(class_avgs)
 
-    _plot_class_averages(class_avgs_as_array, "lloyd_init_class_averages.png")
+    plot_class_averages(class_avgs_as_array, "lloyd_init_class_averages.png")
     angles, shifts = _search_angles_and_shifts_all_images(
         images,
         class_avgs_as_array,
@@ -340,7 +340,7 @@ def _run_mra_lloyd_kmeans(
             False,
             None,
         )
-        _plot_class_averages(
+        plot_class_averages(
             class_avgs_as_array,
             f"lloyd_it{i}_class_averages.png",
         )

@@ -70,7 +70,9 @@ def compute_recon_errors(
         rotation_op = RotateFFT(
             rotation_angle=angle, frequency_grid=frequency_grid, dtype=centroid.dtype
         )
-        shift_op = PhaseShiftFFT(offset=shift, frequency_grid=frequency_grid)
+        shift_op = PhaseShiftFFT(
+            offset=shift, frequency_grid=frequency_grid / image_config.pixel_size
+        )
         transformed = rotation_op.mv(centroid)
         transformed = mask_operator(transformed)
         transformed = ctf * shift_op.mv(transformed)
