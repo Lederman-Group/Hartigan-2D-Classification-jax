@@ -25,8 +25,8 @@ def compute_final_classes(
     assignments = np.zeros((n_images,), dtype=np.int32)
     batch_size = 5000
 
-    class_averages_lhs = jnp.zeros_like(carry.class_averages.lhs)
-    class_averages_rhs = jnp.zeros_like(carry.class_averages.rhs)
+    class_averages_lhs = jnp.zeros_like(carry["class_averages"].lhs)
+    class_averages_rhs = jnp.zeros_like(carry["class_averages"].rhs)
 
     for i in tqdm(
         range(0, n_images, batch_size),
@@ -41,9 +41,19 @@ def compute_final_classes(
             whitening_filter=whitening_filter,
         )
 
+        subset_size = len(batch_indices)
+        carry_batch = Class2DCarry(
+            angles=jnp.zeros((subset_size, n_classes)),
+            shifts=jnp.zeros((subset_size, n_classes, 2)),
+            assignments=jnp.ones((subset_size,), dtype=np.int32) * -1,
+            class_averages=Class2DAverage(
+                lhs=carry["class_averages"].lhs,
+                rhs=carry["class_averages"].rhs,
+            ),
+        )
         carry_batch = toolbox.search_angles_and_shifts(
             data=data,
-            carry=carry,
+            carry=carry_batch,
         )
         carry_batch = toolbox.assign(
             data=data,
@@ -58,12 +68,12 @@ def compute_final_classes(
             carry=carry_batch,
         )
 
-        class_averages_lhs += carry_batch.class_averages.lhs
-        class_averages_rhs += carry_batch.class_averages.rhs
+        class_averages_lhs += carry_batch["class_averages"].lhs
+        class_averages_rhs += carry_batch["class_averages"].rhs
 
-        angles[batch_indices] = carry_batch.angles
-        shifts[batch_indices] = carry_batch.shifts
-        assignments[batch_indices] = carry_batch.assignments
+        angles[batch_indices] = carry_batch["angles"]
+        shifts[batch_indices] = carry_batch["shifts"]
+        assignments[batch_indices] = carry_batch["assignments"]
 
     class_averages = Class2DAverage(lhs=class_averages_lhs, rhs=class_averages_rhs)
 

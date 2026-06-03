@@ -41,28 +41,28 @@ class Class2DAveraging(eqx.Module):
         centers_rhs: bool = False,
         n_images_in_parallel: int = 1,
     ) -> Class2DCarry:
-        assigned_angles = carry.angles[
-            jnp.arange(data.images_fft.shape[0]), carry.assignments
+        assigned_angles = carry["angles"][
+            jnp.arange(data["images_fft"].shape[0]), carry["assignments"]
         ]
-        assigned_shifts = carry.shifts[
-            jnp.arange(data.images_fft.shape[0]), carry.assignments
+        assigned_shifts = carry["shifts"][
+            jnp.arange(data["images_fft"].shape[0]), carry["assignments"]
         ]
 
         # print("Adjoint images")
         adj_images = _adj_rotate_and_translate_image_batch(
-            data.ctfs * data.images_fft,
+            data["ctfs"] * data["images_fft"],
             assigned_angles,
             assigned_shifts,
-            data.image_config,
+            data["image_config"],
             rotation_options=rotation_options,
             n_images_in_parallel=n_images_in_parallel,
         )
 
         # print("Adjoint ctfs^2")
         adj_ctfs2 = _adj_rotate_image_batch(
-            jnp.abs(data.ctfs) ** 2,
+            jnp.abs(data["ctfs"]) ** 2,
             assigned_angles,
-            data.image_config,
+            data["image_config"],
             rotation_options=rotation_options,
             n_images_in_parallel=n_images_in_parallel,
         )
@@ -71,23 +71,23 @@ class Class2DAveraging(eqx.Module):
         class_averages, centers_of_mass = filter_bmap(
             lambda x: _compute_class_avg(
                 adj_images,
-                carry.assignments,
+                carry["assignments"],
                 adj_ctfs2,
                 x,
-                data.image_config,
+                data["image_config"],
                 centers_rhs,
             ),
             xs=jnp.arange(self.n_classes),
             batch_size=1,
         )
 
-        shifts = carry.shifts + centers_of_mass[None, ...]
+        shifts = carry["shifts"] + centers_of_mass[None, ...]
 
         return Class2DCarry(
             class_averages=class_averages,
-            angles=carry.angles,
+            angles=carry["angles"],
             shifts=shifts,
-            assignments=carry.assignments,
+            assignments=carry["assignments"],
         )
 
 

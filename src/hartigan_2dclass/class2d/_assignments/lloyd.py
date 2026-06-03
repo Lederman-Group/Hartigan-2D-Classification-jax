@@ -33,16 +33,16 @@ class LloydClassAssignment(BaseClassAssignment):
         n_classes_in_parallel: int = 1,
     ) -> Int[Array, " n_images"]:
         class_averages_as_array = convert_class_averages_to_array(
-            carry.class_averages, mask=data.mask, lp_filter=None
+            carry["class_averages"], mask=data["mask"], lp_filter=None
         )
         return _compute_lloyd_assignments(
-            images_fft=data.images_fft,
-            ctfs=data.ctfs,
-            angles=carry.angles,
-            shifts=carry.shifts,
+            images_fft=data["images_fft"],
+            ctfs=data["ctfs"],
+            angles=carry["angles"],
+            shifts=carry["shifts"],
             class_averages=class_averages_as_array,
-            image_config=data.image_config,
-            mask=data.mask,
+            image_config=data["image_config"],
+            mask=data["mask"],
             rotation_options=rotation_options,
             key=key,
             uncertainty=uncertainty,

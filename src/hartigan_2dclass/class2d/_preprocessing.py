@@ -69,15 +69,6 @@ class DatasetPreprocessor(eqx.Module):
                 n_images_in_parallel=n_images_in_parallel,
             )
 
-        # Window the dataset
-        if self.window_dataset:
-            mask_windowing = cxim.CircularCosineMask(
-                image_config.get_coordinate_grid(physical=False),
-                radius=image_config.shape[0] // 2 * 0.85,
-                rolloff_width=image_config.shape[0] // 2 * (0.99 - 0.85),
-            )
-            images = images * mask_windowing.get()[None, ...]
-
         original_shape = image_config.shape
 
         # Prepare for padding
@@ -119,6 +110,15 @@ class DatasetPreprocessor(eqx.Module):
 
         else:
             images = _normalize_image_stack(images, image_config, original_shape)
+
+        # Window the dataset
+        if self.window_dataset:
+            mask_windowing = cxim.CircularCosineMask(
+                image_config.get_coordinate_grid(physical=False),
+                radius=original_shape[0] // 2 * 0.85,
+                rolloff_width=original_shape[0] // 2 * (0.99 - 0.85),
+            )
+            images = images * mask_windowing.get()[None, ...]
 
         # Reproducing masking done in CryoSPARC
 
@@ -226,7 +226,11 @@ def _get_corner_mask_nopad(
 
 #### Normalization ####
 def _normalize_image_stack(image_stack, image_config, original_shape):
+    # import matplotlib.pyplot as plt
     corner_mask = _get_corner_mask_nopad(image_config, original_shape)
+
+    # plt.imshow(corner_mask)
+    # plt.imshow(image_stack[0])
     means = jnp.mean(
         image_stack,
         axis=(1, 2),
@@ -240,6 +244,7 @@ def _normalize_image_stack(image_stack, image_config, original_shape):
         ddof=1,
         where=jnp.where(corner_mask == 1.0, True, False)[None, ...],
     )
+    # print(stds)
     scale = jnp.where(stds > 0, 1.0 / stds, 0.0)
     # print(scale)
     normalized_stack = (image_stack - means) * scale

@@ -1,3 +1,5 @@
+from typing import TypedDict
+
 import equinox as eqx
 from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Complex, Float, Int
@@ -28,14 +30,14 @@ class Class2DAverage(eqx.Module):
     rhs: Complex[Array, "y_dim x_dim"]
 
 
-class Class2DCarry(eqx.Module):
+class Class2DCarry(TypedDict):
     assignments: Int[Array, " n_images"]
     angles: Float[Array, "n_images n_classes"]
     shifts: Float[Array, "n_images n_classes 2"]
     class_averages: Class2DAverage
 
 
-class Class2DData(eqx.Module):
+class Class2DData(TypedDict):
     images_fft: Complex[Array, "n_images y_dim x_dim"]
     ctfs: Float[Array, "n_images y_dim x_dim"]
     image_config: BasicImageConfig

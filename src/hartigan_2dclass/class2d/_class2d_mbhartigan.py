@@ -69,12 +69,12 @@ class MBHartigan2DClass(eqx.Module):
         else:
             images_subset_idx = np.arange(n_images)
 
-        if whitening_filter is None:
-            whitening_filter = self.toolbox.compute_whitening_filter(
-                relion_dataset=relion_dataset,
-                downsample_box_size=downsample_box_size,
-                n_images_in_parallel=2000,
-            )
+        # if whitening_filter is None:
+        #     whitening_filter = self.toolbox.compute_whitening_filter(
+        #         relion_dataset=relion_dataset,
+        #         downsample_box_size=downsample_box_size,
+        #         n_images_in_parallel=2000,
+        #     )
 
         class2d_data = self.toolbox.extract_data(
             relion_dataset=relion_dataset,
@@ -103,8 +103,8 @@ class MBHartigan2DClass(eqx.Module):
         )
 
         class_averages_fft = convert_class_averages_to_array(
-            phase2_carry.class_averages,
-            mask=class2d_data.mask,
+            phase2_carry["class_averages"],
+            mask=class2d_data["mask"],
         )
 
         class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
@@ -112,26 +112,26 @@ class MBHartigan2DClass(eqx.Module):
         if diagnostic_output_dir is not None:
             plot_class_averages(
                 class_averages,
-                phase2_carry.assignments,
+                phase2_carry["assignments"],
                 os.path.join(diagnostic_output_dir, "final_class_averages.png"),
                 is_fft=False,
                 padding_factor=self.toolbox.dataset_preprocessor.padding_factor,
             )
             jnp.savez(
                 os.path.join(diagnostic_output_dir, "final_solution.npz"),
-                class_averages_rhs=phase2_carry.class_averages.rhs,
-                class_averages_lhs=phase2_carry.class_averages.lhs,
-                assignments=phase2_carry.assignments,
-                angles=phase2_carry.angles,
-                shifts=phase2_carry.shifts,
+                class_averages_rhs=phase2_carry["class_averages"].rhs,
+                class_averages_lhs=phase2_carry["class_averages"].lhs,
+                assignments=phase2_carry["assignments"],
+                angles=phase2_carry["angles"],
+                shifts=phase2_carry["shifts"],
                 n_iters=n_iters,
             )
 
         return Class2DSolution(
             class_averages=class_averages,
-            assignments=phase2_carry.assignments,
-            angles=phase2_carry.angles,
-            shifts=phase2_carry.shifts,
+            assignments=phase2_carry["assignments"],
+            angles=phase2_carry["angles"],
+            shifts=phase2_carry["shifts"],
             n_iters=jnp.asarray(n_iters),
         )
 
@@ -158,13 +158,13 @@ def _run_2dclass_mbhartigan_kmeans(
 
     if diagnostic_output_dir is not None:
         class_avgs_as_array = convert_class_averages_to_array(
-            carry.class_averages,
-            mask=data.mask,
+            carry["class_averages"],
+            mask=data["mask"],
             lp_filter=lp_filter,
         )
         plot_class_averages(
             class_avgs_as_array,
-            carry.assignments,
+            carry["assignments"],
             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
             padding_factor=toolbox.dataset_preprocessor.padding_factor,
         )
@@ -179,8 +179,8 @@ def _run_2dclass_mbhartigan_kmeans(
         uncertainty=10.0,
     )
 
-    # old_assignments = carry.assignments.copy()
-    # old_old_assignments = carry.assignments.copy()
+    # old_assignments = carry["assignments"].copy()
+    # old_old_assignments = carry["assignments"].copy()
     # n_iters = 0
 
     # print("Running initial Lloyd iterations...")
@@ -209,34 +209,34 @@ def _run_2dclass_mbhartigan_kmeans(
 
     #     if diagnostic_output_dir is not None:
     #         class_avgs_as_array = convert_class_averages_to_array(
-    #             carry.class_averages, mask=data.mask
+    #             carry["class_averages"], mask=data["mask"]
     #         )
     #         plot_class_averages(
     #             class_avgs_as_array,
-    #             carry.assignments,
+    #             carry["assignments"],
     #             os.path.join(diagnostic_output_dir, f"lloyd_it_{i}_class_averages.png"),
     #         )
     #         # save all quantities
     #         jnp.savez(
     #             os.path.join(diagnostic_output_dir, f"lloyd_it_{i}_quantities.npz"),
     #             class_averages=class_avgs_as_array,
-    #             assignments=carry.assignments,
-    #             angles=carry.angles,
-    #             shifts=carry.shifts,
+    #             assignments=carry["assignments"],
+    #             angles=carry["angles"],
+    #             shifts=carry["shifts"],
     #         )
 
-    #     if jnp.all(carry.assignments == old_assignments):
+    #     if jnp.all(carry["assignments"] == old_assignments):
     #         break
-    #     old_assignments = carry.assignments.copy()
+    #     old_assignments = carry["assignments"].copy()
 
-    # old_assignments = carry.assignments.copy()
-    # old_old_assignments = carry.assignments.copy()
+    # old_assignments = carry["assignments"].copy()
+    # old_old_assignments = carry["assignments"].copy()
     n_iters = 0
 
-    n_images = data.images_fft.shape[0]
+    n_images = data["images_fft"].shape[0]
     ordered_indices = jnp.arange(n_images)
     print("Running MB-Hartigan iterations...")
-    for i in tqdm(range(20), desc="MB-Hartigan Iterations"):
+    for i in tqdm(range(max_iters), desc="MB-Hartigan Iterations"):
         n_iters += 1
         key_assign, subkey = jr.split(key_assign)
         perm_indices = jr.permutation(subkey, ordered_indices)
@@ -266,15 +266,16 @@ def _run_2dclass_mbhartigan_kmeans(
             carry = toolbox.search_angles_and_shifts(
                 data=data,
                 carry=carry,
+                removes_sample_influence=True,
             )
 
             if diagnostic_output_dir is not None:
                 class_avgs_as_array = convert_class_averages_to_array(
-                    carry.class_averages, mask=data.mask
+                    carry["class_averages"], mask=data["mask"]
                 )
                 plot_class_averages(
                     class_avgs_as_array,
-                    carry.assignments,
+                    carry["assignments"],
                     os.path.join(
                         diagnostic_output_dir, f"mb_hartigan_epoch_{i}_it_{iter_c}.png"
                     ),
@@ -286,20 +287,20 @@ def _run_2dclass_mbhartigan_kmeans(
                         diagnostic_output_dir,
                         f"mb_hartigan_epoch_{i}_it_{iter_c}_quantities.npz",
                     ),
-                    class_averages_rhs=carry.class_averages.rhs,
-                    class_averages_lhs=carry.class_averages.lhs,
-                    assignments=carry.assignments,
-                    angles=carry.angles,
-                    shifts=carry.shifts,
+                    class_averages_rhs=carry["class_averages"].rhs,
+                    class_averages_lhs=carry["class_averages"].lhs,
+                    assignments=carry["assignments"],
+                    angles=carry["angles"],
+                    shifts=carry["shifts"],
                 )
             iter_c += 1
 
-        # if jnp.all(carry.assignments == old_assignments):
+        # if jnp.all(carry["assignments"] == old_assignments):
         #     break
-        # if i > 1 and jnp.all(carry.assignments == old_old_assignments):
+        # if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
         #     break
         # old_old_assignments = old_assignments.copy()
-        # old_assignments = carry.assignments.copy()
+        # old_assignments = carry["assignments"].copy()
 
     return carry, n_iters
 
@@ -323,13 +324,13 @@ def _run_2dclass_mbhartigan_kmeans(
 
 #     if diagnostic_output_dir is not None:
 #         class_avgs_as_array = convert_class_averages_to_array(
-#             carry.class_averages,
-#             mask=data.mask,
+#             carry["class_averages"],
+#             mask=data["mask"],
 #             lp_filter=lp_filter,
 #         )
 #         plot_class_averages(
 #             class_avgs_as_array,
-#             carry.assignments,
+#             carry["assignments"],
 #             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
 #         )
 
@@ -344,8 +345,8 @@ def _run_2dclass_mbhartigan_kmeans(
 #         uncertainty=10.0,
 #     )
 
-#     old_assignments = carry.assignments.copy()
-#     old_old_assignments = carry.assignments.copy()
+#     old_assignments = carry["assignments"].copy()
+#     old_old_assignments = carry["assignments"].copy()
 #     n_iters = 0
 
 #     for i in tqdm(range(max_iters)):
@@ -379,28 +380,28 @@ def _run_2dclass_mbhartigan_kmeans(
 
 #         if diagnostic_output_dir is not None:
 #             class_avgs_as_array = convert_class_averages_to_array(
-#                 carry.class_averages, mask=data.mask
+#                 carry["class_averages"], mask=data["mask"]
 #             )
 #             plot_class_averages(
 #                 class_avgs_as_array,
-#                 carry.assignments,
+#                 carry["assignments"],
 #                 os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
 #             )
 #             # save all quantities
 #             jnp.savez(
 #                 os.path.join(diagnostic_output_dir, f"it_{i}_quantities.npz"),
 #                 class_averages=class_avgs_as_array,
-#                 assignments=carry.assignments,
-#                 angles=carry.angles,
-#                 shifts=carry.shifts,
+#                 assignments=carry["assignments"],
+#                 angles=carry["angles"],
+#                 shifts=carry["shifts"],
 #             )
 
-#         if jnp.all(carry.assignments == old_assignments):
+#         if jnp.all(carry["assignments"] == old_assignments):
 #             break
-#         if i > 1 and jnp.all(carry.assignments == old_old_assignments):
+#         if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
 #             break
 #         old_old_assignments = old_assignments.copy()
-#         old_assignments = carry.assignments.copy()
+#         old_assignments = carry["assignments"].copy()
 
 #     return carry, n_iters
 
@@ -424,13 +425,13 @@ def _run_2dclass_mbhartigan_kmeans(
 
 #     if diagnostic_output_dir is not None:
 #         class_avgs_as_array = convert_class_averages_to_array(
-#             carry.class_averages,
-#             mask=data.mask,
+#             carry["class_averages"],
+#             mask=data["mask"],
 #             lp_filter=lp_filter,
 #         )
 #         plot_class_averages(
 #             class_avgs_as_array,
-#             carry.assignments,
+#             carry["assignments"],
 #             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
 #             padding_factor=toolbox.dataset_preprocessor.padding_factor,
 #         )
@@ -445,8 +446,8 @@ def _run_2dclass_mbhartigan_kmeans(
 #         uncertainty=10.0,
 #     )
 
-#     # old_assignments = carry.assignments.copy()
-#     # old_old_assignments = carry.assignments.copy()
+#     # old_assignments = carry["assignments"].copy()
+#     # old_old_assignments = carry["assignments"].copy()
 #     # n_iters = 0
 
 #     # print("Running initial Lloyd iterations...")
@@ -475,11 +476,11 @@ def _run_2dclass_mbhartigan_kmeans(
 
 #     #     if diagnostic_output_dir is not None:
 #     #         class_avgs_as_array = convert_class_averages_to_array(
-#     #             carry.class_averages, mask=data.mask
+#     #             carry["class_averages"], mask=data["mask"]
 #     #         )
 #     #         plot_class_averages(
 #     #             class_avgs_as_array,
-#     #             carry.assignments,
+#     #             carry["assignments"],
 #     #             os.path.join(
 # diagnostic_output_dir, f"lloyd_it_{i}_class_averages.png"),
 #     #         )
@@ -487,17 +488,17 @@ def _run_2dclass_mbhartigan_kmeans(
 #     #         jnp.savez(
 #     #             os.path.join(diagnostic_output_dir, f"lloyd_it_{i}_quantities.npz"),
 #     #             class_averages=class_avgs_as_array,
-#     #             assignments=carry.assignments,
-#     #             angles=carry.angles,
-#     #             shifts=carry.shifts,
+#     #             assignments=carry["assignments"],
+#     #             angles=carry["angles"],
+#     #             shifts=carry["shifts"],
 #     #         )
 
-#     #     if jnp.all(carry.assignments == old_assignments):
+#     #     if jnp.all(carry["assignments"] == old_assignments):
 #     #         break
-#     #     old_assignments = carry.assignments.copy()
+#     #     old_assignments = carry["assignments"].copy()
 
-#     old_assignments = carry.assignments.copy()
-#     old_old_assignments = carry.assignments.copy()
+#     old_assignments = carry["assignments"].copy()
+#     old_old_assignments = carry["assignments"].copy()
 #     n_iters = 0
 
 #     print("Running MB-Hartigan iterations...")
@@ -532,11 +533,11 @@ def _run_2dclass_mbhartigan_kmeans(
 
 #         if diagnostic_output_dir is not None:
 #             class_avgs_as_array = convert_class_averages_to_array(
-#                 carry.class_averages, mask=data.mask
+#                 carry["class_averages"], mask=data["mask"]
 #             )
 #             plot_class_averages(
 #                 class_avgs_as_array,
-#                 carry.assignments,
+#                 carry["assignments"],
 #                 os.path.join(
 #                     diagnostic_output_dir, f"mb_hartigan_it_{i}_class_averages.png"
 #                 ),
@@ -547,16 +548,16 @@ def _run_2dclass_mbhartigan_kmeans(
 #                 os.path.join(
 # diagnostic_output_dir, f"mb_hartigan_it_{i}_quantities.npz"),
 #                 class_averages=class_avgs_as_array,
-#                 assignments=carry.assignments,
-#                 angles=carry.angles,
-#                 shifts=carry.shifts,
+#                 assignments=carry["assignments"],
+#                 angles=carry["angles"],
+#                 shifts=carry["shifts"],
 #             )
 
-#         if jnp.all(carry.assignments == old_assignments):
+#         if jnp.all(carry["assignments"] == old_assignments):
 #             break
-#         if i > 1 and jnp.all(carry.assignments == old_old_assignments):
+#         if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
 #             break
 #         old_old_assignments = old_assignments.copy()
-#         old_assignments = carry.assignments.copy()
+#         old_assignments = carry["assignments"].copy()
 
 #     return carry, n_iters

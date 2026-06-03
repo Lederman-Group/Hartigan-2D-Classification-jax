@@ -181,13 +181,13 @@ def _run_2dclass_hartigan_kmeans(
 
     if diagnostic_output_dir is not None:
         class_avgs_as_array = convert_class_averages_to_array(
-            carry.class_averages,
-            mask=data.mask,
+            carry["class_averages"],
+            mask=data["mask"],
             lp_filter=lp_filter,
         )
         plot_class_averages(
             class_avgs_as_array,
-            carry.assignments,
+            carry["assignments"],
             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
             padding_factor=toolbox.dataset_preprocessor.padding_factor,
         )
@@ -203,8 +203,8 @@ def _run_2dclass_hartigan_kmeans(
         uncertainty=10.0,
     )
 
-    old_assignments = carry.assignments.copy()
-    old_old_assignments = carry.assignments.copy()
+    old_assignments = carry["assignments"].copy()
+    old_old_assignments = carry["assignments"].copy()
     n_iters = 0
 
     for i in tqdm(range(max_iters)):
@@ -235,11 +235,11 @@ def _run_2dclass_hartigan_kmeans(
         )
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(
-                carry.class_averages, mask=data.mask
+                carry["class_averages"], mask=data["mask"]
             )
             plot_class_averages(
                 class_avgs_as_array,
-                carry.assignments,
+                carry["assignments"],
                 os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
                 padding_factor=toolbox.dataset_preprocessor.padding_factor,
             )
@@ -247,16 +247,16 @@ def _run_2dclass_hartigan_kmeans(
             jnp.savez(
                 os.path.join(diagnostic_output_dir, f"it_{i}_quantities.npz"),
                 class_averages=class_avgs_as_array,
-                assignments=carry.assignments,
-                angles=carry.angles,
-                shifts=carry.shifts,
+                assignments=carry["assignments"],
+                angles=carry["angles"],
+                shifts=carry["shifts"],
             )
 
-        if jnp.all(carry.assignments == old_assignments):
+        if jnp.all(carry["assignments"] == old_assignments):
             break
-        if i > 1 and jnp.all(carry.assignments == old_old_assignments):
+        if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
             break
         old_old_assignments = old_assignments.copy()
-        old_assignments = carry.assignments.copy()
+        old_assignments = carry["assignments"].copy()
 
     return carry, n_iters

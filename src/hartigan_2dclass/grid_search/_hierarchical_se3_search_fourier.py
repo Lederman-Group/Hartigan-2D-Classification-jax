@@ -102,8 +102,8 @@ class FourierSpaceHierarchicaSE3CorrSearch(
         coordinate_grid = image_config.get_coordinate_grid(physical=True)
         shift_search_area = cxim.Rectangular2DCosineMask(
             coordinate_grid,
-            x_width=self.shift_search_range_in_A,
-            y_width=self.shift_search_range_in_A,
+            x_width=self.shift_search_range_in_A * 2,
+            y_width=self.shift_search_range_in_A * 2,
             rolloff_width=0.1,
         ).get()
 
