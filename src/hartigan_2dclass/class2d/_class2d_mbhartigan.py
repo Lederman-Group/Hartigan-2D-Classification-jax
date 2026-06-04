@@ -11,11 +11,13 @@ from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float, PRNGKeyArray
 from tqdm import tqdm
 
+from hartigan_2dclass.operators import LowpassFilter
+
 from ._base_classes import Class2DSolution
 from ._compute_final_classes import compute_final_classes
 from ._diagnostic_utils import plot_class_averages
 from ._toolbox import Class2DToolbox
-from ._utility_classes import Class2DCarry, Class2DData
+from ._utility_classes import Class2DCarry
 from ._utils import convert_class_averages_to_array
 
 
@@ -76,17 +78,13 @@ class MBHartigan2DClass(eqx.Module):
         #         n_images_in_parallel=2000,
         #     )
 
-        class2d_data = self.toolbox.extract_data(
-            relion_dataset=relion_dataset,
-            indices=images_subset_idx,
-            downsample_box_size=downsample_box_size,
-            whitening_filter=whitening_filter,
-        )
-
         print("Running Hartigan's algorithm for 2D classification...")
         phase1_carry, n_iters = _run_2dclass_mbhartigan_kmeans(
             key=key,
-            data=class2d_data,
+            relion_dataset=relion_dataset,
+            subset_indices=images_subset_idx,
+            target_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
             toolbox=self.toolbox,
             subset_batch_size=self.subset_batch_size,
             max_iters=self.max_iters,
@@ -104,7 +102,7 @@ class MBHartigan2DClass(eqx.Module):
 
         class_averages_fft = convert_class_averages_to_array(
             phase2_carry["class_averages"],
-            mask=class2d_data["mask"],
+            # mask=class2d_data["mask"],
         )
 
         class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
@@ -139,15 +137,33 @@ class MBHartigan2DClass(eqx.Module):
 # ################# Clustering Algorithms ########################
 
 
+def linear_schedule(min_value, max_value, iteration, total_iterations):
+    t = np.clip(iteration / total_iterations, 0.0, 1.0)
+    return max_value + t * (min_value - max_value)
+
+
 def _run_2dclass_mbhartigan_kmeans(
     key: PRNGKeyArray,
-    data: Class2DData,
+    relion_dataset: RelionParticleDataset,
+    subset_indices,
+    target_box_size: int | None,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None,
     toolbox: Class2DToolbox,
     subset_batch_size: int,
     *,
     max_iters: int,
     diagnostic_output_dir: str | None,
 ) -> tuple[Class2DCarry, int]:
+    init_resolution = 60.0
+    final_resolution = 6.0
+
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=subset_indices,
+        downsample_box_size=target_box_size,
+        whitening_filter=whitening_filter,
+    )
+
     key_assign, key_init, key_temp = jr.split(key, 3)
 
     print("Initializing class averages...")
@@ -155,6 +171,9 @@ def _run_2dclass_mbhartigan_kmeans(
         key=key_init,
         data=data,
     )
+
+    og_images_fft = data["images_fft"].copy()
+    data["images_fft"] = data["images_fft"] * lp_filter.get()[None, :, :]
 
     if diagnostic_output_dir is not None:
         class_avgs_as_array = convert_class_averages_to_array(
@@ -235,11 +254,24 @@ def _run_2dclass_mbhartigan_kmeans(
 
     n_images = data["images_fft"].shape[0]
     ordered_indices = jnp.arange(n_images)
+    frequency_grid = data["image_config"].get_frequency_grid(physical=True, full=True)
     print("Running MB-Hartigan iterations...")
     for i in tqdm(range(max_iters), desc="MB-Hartigan Iterations"):
         n_iters += 1
         key_assign, subkey = jr.split(key_assign)
         perm_indices = jr.permutation(subkey, ordered_indices)
+        curr_resolution = linear_schedule(
+            min_value=final_resolution,
+            max_value=init_resolution,
+            iteration=i,
+            total_iterations=max_iters,
+        )
+        lp_filter = LowpassFilter(
+            frequency_grid_in_angstroms_or_pixels=frequency_grid,
+            frequency_cutoff=1 / curr_resolution,
+            rolloff_width_fraction=0.1,
+        )
+        data["images_fft"] = og_images_fft * lp_filter.get()[None, :, :]
 
         iter_c = 0
         for start_idx in tqdm(

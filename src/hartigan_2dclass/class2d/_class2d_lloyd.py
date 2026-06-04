@@ -11,11 +11,13 @@ from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float, PRNGKeyArray
 from tqdm import tqdm
 
+from hartigan_2dclass.operators import LowpassFilter
+
 from ._base_classes import Class2DSolution
 from ._compute_final_classes import compute_final_classes
 from ._diagnostic_utils import plot_class_averages
 from ._toolbox import Class2DToolbox
-from ._utility_classes import Class2DCarry, Class2DData
+from ._utility_classes import Class2DCarry
 from ._utils import convert_class_averages_to_array
 
 
@@ -73,21 +75,28 @@ class Lloyd2DClass(eqx.Module):
         #         n_images_in_parallel=2000,
         #     )
 
-        class2d_data = self.toolbox.extract_data(
-            relion_dataset=relion_dataset,
-            indices=images_subset_idx,
-            downsample_box_size=downsample_box_size,
-            whitening_filter=whitening_filter,
-        )
-
         print("Running Lloyd's algorithm for 2D classification...")
         phase1_carry, n_iters = _run_2dclass_lloyd_kmeans(
             key=key,
-            data=class2d_data,
+            relion_dataset=relion_dataset,
+            subset_indices=images_subset_idx,
+            target_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
             toolbox=self.toolbox,
             max_iters=self.max_iters,
             diagnostic_output_dir=diagnostic_output_dir,
         )
+
+        # data = self.toolbox.extract_data(
+        #     relion_dataset=relion_dataset,
+        #     indices=images_subset_idx,
+        #     downsample_box_size=downsample_box_size,
+        #     whitening_filter=whitening_filter,
+        # )
+        # phase1_carry = self.toolbox.average(
+        #     data=data,
+        #     carry=phase1_carry,
+        # )
 
         print("Computing final class averages and assignments...")
         phase2_carry = compute_final_classes(
@@ -100,7 +109,7 @@ class Lloyd2DClass(eqx.Module):
 
         class_averages_fft = convert_class_averages_to_array(
             phase2_carry["class_averages"],
-            mask=class2d_data["mask"],
+            # mask=class2d_data["mask"],
         )
 
         class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
@@ -132,20 +141,40 @@ class Lloyd2DClass(eqx.Module):
         )
 
 
+def linear_schedule(min_value, max_value, iteration, total_iterations):
+    t = np.clip(iteration / total_iterations, 0.0, 1.0)
+    return max_value + t * (min_value - max_value)
+
+
 def _run_2dclass_lloyd_kmeans(
     key: PRNGKeyArray,
-    data: Class2DData,
+    relion_dataset: RelionParticleDataset,
+    subset_indices,
+    target_box_size: int | None,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None,
     toolbox: Class2DToolbox,
     *,
     max_iters: int,
     diagnostic_output_dir: str | None,
 ) -> tuple[Class2DCarry, int]:
+    init_resolution = 60.0
+    final_resolution = 6.0
+
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=subset_indices,
+        downsample_box_size=target_box_size,
+        whitening_filter=whitening_filter,
+    )
+
     key_init, key_temp = jr.split(key)
     print("Initializing class averages...")
     carry, lp_filter = toolbox.initialize_classes(
-        key=key_init,
-        data=data,
+        key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
     )
+
+    og_images_fft = data["images_fft"].copy()
+    data["images_fft"] = data["images_fft"] * lp_filter.get()[None, :, :]
 
     if diagnostic_output_dir is not None:
         class_avgs_as_array = convert_class_averages_to_array(
@@ -175,9 +204,23 @@ def _run_2dclass_lloyd_kmeans(
     old_assignments = carry["assignments"].copy()
     n_iters = 0
 
+    frequency_grid = data["image_config"].get_frequency_grid(physical=True, full=True)
     print("Running iterations...")
     for i in tqdm(range(max_iters)):
         n_iters += 1
+
+        curr_resolution = linear_schedule(
+            min_value=final_resolution,
+            max_value=init_resolution,
+            iteration=i,
+            total_iterations=max_iters,
+        )
+        lp_filter = LowpassFilter(
+            frequency_grid_in_angstroms_or_pixels=frequency_grid,
+            frequency_cutoff=1 / curr_resolution,
+            rolloff_width_fraction=0.1,
+        )
+        data["images_fft"] = og_images_fft * lp_filter.get()[None, :, :]
 
         carry = toolbox.average(
             data=data,
@@ -191,7 +234,7 @@ def _run_2dclass_lloyd_kmeans(
             data=data,
             carry=carry,
         )
-        print(carry["shifts"])
+        # print(carry["shifts"])
         carry = toolbox.assign(
             data=data,
             carry=carry,

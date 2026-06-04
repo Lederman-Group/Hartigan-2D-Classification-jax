@@ -188,13 +188,11 @@ class Class2DToolbox(eqx.Module):
     def compute_whitening_filter(
         self,
         relion_dataset: RelionParticleDataset,
-        downsample_box_size: int | None,
         *,
         n_images_in_parallel: int | None = None,
     ) -> Float[Array, "y_dim x_dim"]:
         return self.dataset_preprocessor.compute_whitening_filter(
             relion_dataset=relion_dataset,
-            downsample_box_size=downsample_box_size,
             n_images_in_parallel=n_images_in_parallel
             if n_images_in_parallel is not None
             else self.compute_settings["n_images_in_parallel"],
@@ -219,12 +217,13 @@ class Class2DToolbox(eqx.Module):
         self,
         key: PRNGKeyArray,
         data: Class2DData,
+        frequency_cutoff_in_A: float = 1 / 60.0,
     ) -> tuple[Class2DCarry, LowpassFilter]:
         frequency_grid = data["image_config"].get_frequency_grid(physical=True, full=True)
         lp_filter = LowpassFilter(
             frequency_grid,
-            frequency_cutoff=1 / 60,  # 60A resolution cutoff
-            grid_spacing=data["image_config"].pixel_size,
+            frequency_cutoff=frequency_cutoff_in_A,  # resolution cutoff
+            rolloff_width_fraction=0.1,
         )
 
         n_images = data["images_fft"].shape[0]

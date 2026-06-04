@@ -25,18 +25,33 @@ class DatasetPreprocessor(eqx.Module):
     padding_factor: float
     centers_particles: bool
 
+    def __init__(
+        self,
+        mask_radius_fraction=0.95,
+        mask_rolloff_width=0.1,
+        window_dataset=True,
+        window_inner_radius=0.85,
+        window_outer_radius=0.99,
+        padding_factor=2.0,
+        centers_particles=False,
+    ):
+        self.mask_radius_fraction = mask_radius_fraction
+        self.mask_rolloff_width = mask_rolloff_width
+        self.window_dataset = window_dataset
+        self.window_inner_radius = window_inner_radius
+        self.window_outer_radius = window_outer_radius
+        self.padding_factor = padding_factor
+        self.centers_particles = centers_particles
+
     def compute_whitening_filter(
         self,
         relion_dataset: RelionParticleDataset,
-        downsample_box_size: int | None,
         *,
         n_images_in_parallel: int,
     ) -> Float[Array, "y_dim x_dim"]:
         return _compute_whitening_filter(
             relion_dataset=relion_dataset,
             n_images_in_parallel=n_images_in_parallel,
-            target_box_size=downsample_box_size,
-            padding_factor=self.padding_factor,
         )
 
     def extract_data(
@@ -53,6 +68,7 @@ class DatasetPreprocessor(eqx.Module):
 
         images = jnp.asarray(relion_stack["images"])
 
+        # (optional) Center Particles
         if self.centers_particles:
             images = center_particle_stack(
                 images,
@@ -61,11 +77,13 @@ class DatasetPreprocessor(eqx.Module):
                 n_images_in_parallel=n_images_in_parallel,
             )
 
+        # Downsample images if requested
         if downsample_box_size is not None:
-            images, image_config = _downsample_images(
+            images, image_config, whitening_filter = _downsample_images(
                 images,
                 image_config,
                 target_box_size=downsample_box_size,
+                whitening_filter=whitening_filter,
                 n_images_in_parallel=n_images_in_parallel,
             )
 
@@ -81,15 +99,26 @@ class DatasetPreprocessor(eqx.Module):
             voltage_in_kilovolts=image_config.voltage_in_kilovolts,
             precompute_mode="all",
         )
+
+        # Pad images
         images = jax.vmap(cxim.pad_to_shape, in_axes=(0, None))(
             images, image_config.shape
         )
+
+        # Pad whitening filter
+        if whitening_filter is not None:
+            whitening_filter = cxim.fftn(
+                cxim.pad_to_shape(cxim.ifftn(whitening_filter), image_config.shape)
+            ).real
+
+        # Compute CTFs with padded shape
         ctfs = _compute_ctf(
             relion_stack["parameters"]["transfer_theory"],
             image_config,
             n_images_in_parallel,
         )
 
+        # Corner mask used during 2D Classification
         coordinate_grid = image_config.get_coordinate_grid(physical=False)
         mask_class2d = FourierMask(
             cxim.CircularCosineMask(
@@ -99,6 +128,7 @@ class DatasetPreprocessor(eqx.Module):
             ).get()
         )
 
+        # Whiten images and CTF, and apply Gaussian Normalization to the images
         if whitening_filter is not None:
             images_fft = cxim.fftn(images, axes=(-2, -1)) * whitening_filter[None, ...]
             images = _normalize_image_stack(
@@ -111,6 +141,7 @@ class DatasetPreprocessor(eqx.Module):
         else:
             images = _normalize_image_stack(images, image_config, original_shape)
 
+        # Reproducing masking done in CryoSPARC
         # Window the dataset
         if self.window_dataset:
             mask_windowing = cxim.CircularCosineMask(
@@ -120,15 +151,15 @@ class DatasetPreprocessor(eqx.Module):
             )
             images = images * mask_windowing.get()[None, ...]
 
-        # Reproducing masking done in CryoSPARC
-
+        # Compute Fourier transforms
         images_fft = cxim.fftn(images, axes=(-2, -1))
 
         # Remove DC component
         images_fft = images_fft.at[:, 0, 0].set(0.0)
 
-        # mask_fft_corners = jnp.fft.fftshift(mask_class2d.array)
-        # ctfs *= mask_fft_corners[None, ...]
+        # if whitening_filter is not None:
+        # import matplotlib.pyplot as plt
+        # plt.imshow(whitening_filter)
 
         return Class2DData(
             images_fft=images_fft,
@@ -373,25 +404,12 @@ def _compute_binned_powerspectrum_stack(
 def _compute_whitening_filter(
     relion_dataset: RelionParticleDataset,
     n_images_in_parallel: int,
-    target_box_size: int | None,
-    padding_factor: float,
 ):
     image_config = relion_dataset.parameter_file[0]["image_config"]
-    if target_box_size is not None:
-        image_config = _get_downsampled_image_config(image_config, target_box_size)
+    whitening_mask = _get_corner_mask_nopad(image_config, image_config.shape)
 
-    original_shape = image_config.shape
-
-    # image_config = BasicImageConfig(
-    #     shape=(
-    #         int(image_config.shape[0] * padding_factor),
-    #         int(image_config.shape[1] * padding_factor),
-    #     ),
-    #     pixel_size=image_config.pixel_size,
-    #     voltage_in_kilovolts=image_config.voltage_in_kilovolts,
-    #     precompute_mode="all",
-    # )
-    whitening_mask = _get_corner_mask_nopad(image_config, original_shape)
+    # import matplotlib.pyplot as plt
+    # plt.imshow(whitening_mask)
 
     n_images = len(relion_dataset)
     n_mask_pixels = jnp.sum(whitening_mask)
@@ -409,14 +427,6 @@ def _compute_whitening_filter(
         batch_indices = np.arange(i, min(i + n_images_in_parallel, n_images))
         stack = relion_dataset[batch_indices]
         images = jnp.asarray(stack["images"])
-        if target_box_size is not None:
-            images, _ = _downsample_images(
-                images,
-                image_config,
-                target_box_size=target_box_size,
-                n_images_in_parallel=n_images_in_parallel,
-            )
-        # images = batch_pad_to_shape(images, image_config.shape)
         images = images * whitening_mask[None, ...]
         mean_est += images.sum()
         noise_psd_est += jnp.sum(jnp.abs(cxim.fftn(images, axes=(-2, -1))) ** 2, axis=0)
@@ -429,13 +439,6 @@ def _compute_whitening_filter(
         0.0,
         jax.lax.rsqrt(noise_psd_est),
     )
-    padded_shape = (
-        int(image_config.shape[0] * padding_factor),
-        int(image_config.shape[1] * padding_factor),
-    )
-    whitening_filter = cxim.fftn(
-        cxim.pad_to_shape(cxim.ifftn(whitening_filter), padded_shape)
-    ).real
     whitening_filter = whitening_filter.at[0, 0].set(0.0)
 
     return whitening_filter
@@ -470,17 +473,27 @@ def _downsample_images(
     images: Float[Array, "n_images y_dim x_dim"],
     image_config: BasicImageConfig,
     target_box_size: int,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None,
     *,
     n_images_in_parallel: int,
 ):
     new_shape = (target_box_size, target_box_size)
     ds_image_config = _get_downsampled_image_config(image_config, target_box_size)
 
-    return filter_bmap(
+    if whitening_filter is not None:
+        whitening_filter_ds = cxim.crop_to_shape(
+            jnp.fft.fftshift(whitening_filter), shape=new_shape
+        )
+        whitening_filter_ds = jnp.fft.ifftshift(whitening_filter_ds)
+    else:
+        whitening_filter_ds = None
+
+    images_ds = filter_bmap(
         lambda x: _downsample_image(x, new_shape),
         xs=images,
         batch_size=n_images_in_parallel,
-    ), ds_image_config
+    )
+    return images_ds, ds_image_config, whitening_filter_ds
 
 
 @eqx.filter_vmap(in_axes=(eqx.if_array(0), None))

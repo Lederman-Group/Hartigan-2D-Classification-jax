@@ -20,7 +20,6 @@ class LowpassFilter(AbstractFilter, strict=True):
             Float[Array, "y_dim x_dim 2"] | Float[Array, "z_dim y_dim x_dim 3"]
         ),
         frequency_cutoff: FloatLike,
-        grid_spacing: FloatLike = 1.0,
         rolloff_width_fraction: FloatLike = 0.05,
     ):
         """**Arguments:**
@@ -38,7 +37,6 @@ class LowpassFilter(AbstractFilter, strict=True):
         """
         self.array = _compute_lowpass_filter(
             frequency_grid_in_angstroms_or_pixels,
-            jnp.asarray(grid_spacing),
             jnp.asarray(frequency_cutoff),
             jnp.asarray(rolloff_width_fraction),
         )
@@ -86,7 +84,6 @@ class BandpassFilter(AbstractFilter, strict=True):
             frequency_grid_in_angstroms_or_pixels,
             jnp.asarray(low_frequency_cutoff),
             jnp.asarray(high_frequency_cutoff),
-            jnp.asarray(grid_spacing),
             jnp.asarray(rolloff_width_fraction),
         )
 
@@ -97,11 +94,10 @@ class BandpassFilter(AbstractFilter, strict=True):
 
 def _compute_lowpass_filter(
     frequency_grid: Float[Array, "y_dim x_dim 2"] | Float[Array, "z_dim y_dim x_dim 3"],
-    grid_spacing: Float[Array, ""],
     frequency_cutoff: Float[Array, ""],
     rolloff_width_fraction: Float[Array, ""],
 ) -> Float[Array, "y_dim x_dim"] | Float[Array, "z_dim y_dim x_dim"]:
-    rolloff_width = rolloff_width_fraction * (frequency_cutoff / grid_spacing)
+    rolloff_width = rolloff_width_fraction * jnp.abs(frequency_grid[0, :, 0]).max()
 
     radial_frequency_grid = jnp.linalg.norm(frequency_grid, axis=-1)
 
@@ -133,13 +129,12 @@ def _compute_lowpass_filter(
 
 def _compute_bandpass_filter(
     frequency_grid: Float[Array, "y_dim x_dim 2"] | Float[Array, "z_dim y_dim x_dim 3"],
-    grid_spacing: Float[Array, ""],
     low_frequency_cutoff: Float[Array, ""],
     high_frequency_cutoff: Float[Array, ""],
     rolloff_width_fraction: Float[Array, ""],
 ) -> Float[Array, "y_dim x_dim"] | Float[Array, "z_dim y_dim x_dim"]:
-    rolloff_width_low = rolloff_width_fraction * (low_frequency_cutoff / grid_spacing)
-    rolloff_width_high = rolloff_width_fraction * (high_frequency_cutoff / grid_spacing)
+    rolloff_width_low = rolloff_width_fraction * (low_frequency_cutoff)
+    rolloff_width_high = rolloff_width_fraction * (high_frequency_cutoff)
 
     radial_frequency_grid = jnp.linalg.norm(frequency_grid, axis=-1)
 
