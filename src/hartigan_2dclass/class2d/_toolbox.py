@@ -431,6 +431,7 @@ def _search_angles_and_shifts(
         class_average=class_average_as_array,
         image_config=data["image_config"],
         rotation_options=rotation_options,
+        mask=data["mask"],
         n_angles_in_parallel=compute_settings["n_angles_in_parallel"],
         n_shifts_in_parallel=compute_settings["n_shifts_in_parallel"],
     )

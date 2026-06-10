@@ -11,8 +11,6 @@ from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float, PRNGKeyArray
 from tqdm import tqdm
 
-from hartigan_2dclass.operators import LowpassFilter
-
 from ._base_classes import Class2DSolution
 from ._compute_final_classes import compute_final_classes
 from ._diagnostic_utils import plot_class_averages
@@ -158,12 +156,12 @@ def _run_2dclass_lloyd_kmeans(
     diagnostic_output_dir: str | None,
 ) -> tuple[Class2DCarry, int]:
     init_resolution = 60.0
-    final_resolution = 6.0
+    # final_resolution = 6.0
 
     data = toolbox.extract_data(
         relion_dataset=relion_dataset,
         indices=subset_indices,
-        downsample_box_size=target_box_size,
+        downsample_box_size=32,
         whitening_filter=whitening_filter,
     )
 
@@ -172,9 +170,6 @@ def _run_2dclass_lloyd_kmeans(
     carry, lp_filter = toolbox.initialize_classes(
         key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
     )
-
-    og_images_fft = data["images_fft"].copy()
-    data["images_fft"] = data["images_fft"] * lp_filter.get()[None, :, :]
 
     if diagnostic_output_dir is not None:
         class_avgs_as_array = convert_class_averages_to_array(
@@ -204,30 +199,22 @@ def _run_2dclass_lloyd_kmeans(
     old_assignments = carry["assignments"].copy()
     n_iters = 0
 
-    frequency_grid = data["image_config"].get_frequency_grid(physical=True, full=True)
     print("Running iterations...")
     for i in tqdm(range(max_iters)):
         n_iters += 1
 
-        curr_resolution = linear_schedule(
-            min_value=final_resolution,
-            max_value=init_resolution,
-            iteration=i,
-            total_iterations=max_iters,
-        )
-        lp_filter = LowpassFilter(
-            frequency_grid_in_angstroms_or_pixels=frequency_grid,
-            frequency_cutoff=1 / curr_resolution,
-            rolloff_width_fraction=0.1,
-        )
-        data["images_fft"] = og_images_fft * lp_filter.get()[None, :, :]
+        if i == max_iters // 2:
+            data = toolbox.extract_data(
+                relion_dataset=relion_dataset,
+                indices=subset_indices,
+                downsample_box_size=64,
+                whitening_filter=whitening_filter,
+            )
 
         carry = toolbox.average(
             data=data,
             carry=carry,
-            # centers_rhs=True if toolbox.estimates_shifts else False,
-            # centers_rhs=False,
-            centers_rhs=True,
+            centers_rhs=True if toolbox.estimates_shifts else False,
         )
 
         carry = toolbox.search_angles_and_shifts(
@@ -261,11 +248,24 @@ def _run_2dclass_lloyd_kmeans(
                 assignments=carry["assignments"],
                 angles=carry["angles"],
                 shifts=carry["shifts"],
+                subset_indices=subset_indices,
             )
 
         if jnp.all(carry["assignments"] == old_assignments):
             break
         old_assignments = carry["assignments"].copy()
     print("...done")
+
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=subset_indices,
+        downsample_box_size=target_box_size,
+        whitening_filter=whitening_filter,
+    )
+
+    carry = toolbox.average(
+        data=data,
+        carry=carry,
+    )
 
     return carry, n_iters

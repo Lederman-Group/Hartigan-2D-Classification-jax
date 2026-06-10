@@ -9,7 +9,7 @@ from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Complex, Float, Inexact, Int
 
-from hartigan_2dclass.operators import RotateFFT
+from hartigan_2dclass.operators import FourierMask, RotateFFT
 
 from ._hierarchical_angle_search import (
     _get_best_neighbors,
@@ -41,6 +41,7 @@ class AbstractFourierHierarchicalSE3Search(eqx.Module, strict=True):
         class_average: Complex[Array, "y_dim x_dim"],
         image_config: BasicImageConfig,
         rotation_options: dict[str, Any],
+        mask: FourierMask,
         *,
         n_angles_in_parallel: int = 1,
         n_shifts_in_parallel: int = 1,
@@ -95,6 +96,7 @@ class FourierSpaceHierarchicaSE3CorrSearch(
         class_average: Complex[Array, "y_dim x_dim"],
         image_config: BasicImageConfig,
         rotation_options: dict[str, Any],
+        mask: FourierMask,
         *,
         n_angles_in_parallel: int = 1,
         n_shifts_in_parallel: int = 1,
@@ -115,6 +117,7 @@ class FourierSpaceHierarchicaSE3CorrSearch(
             shift_search_area,
             image_config,
             rotation_options,
+            mask,
             n_angles_in_parallel,
         )
 
@@ -137,6 +140,7 @@ class FourierSpaceHierarchicaSE3CorrSearch(
                 shift_search_area,
                 image_config,
                 rotation_options,
+                mask,
                 n_angles_in_parallel,
             )
 
@@ -151,6 +155,7 @@ class FourierSpaceHierarchicaSE3CorrSearch(
             shift_search_area,
             image_config,
             rotation_options,
+            mask,
             n_angles_in_parallel,
         )
         best_angle = next_angles[correlations.argmax()]
@@ -202,6 +207,7 @@ class FourierSpaceHierarchicaSE3NoShiftSearch(
         class_average: Complex[Array, "y_dim x_dim"],
         image_config: BasicImageConfig,
         rotation_options: dict[str, Any],
+        mask: FourierMask,
         *,
         n_angles_in_parallel: int = 1,
         n_shifts_in_parallel: int = 1,
@@ -254,7 +260,7 @@ class FourierSpaceHierarchicaSE3NoShiftSearch(
         return best_angle, best_shift
 
 
-@eqx.filter_vmap(in_axes=(0, None, None, None, None, None, None))
+@eqx.filter_vmap(in_axes=(0, None, None, None, None, None, None, None))
 def _compute_correlation_at_optimal_shift_crosscor(
     angle: Float[Array, ""],
     target_image_fft: Complex[Array, "y_dim x_dim"],
@@ -263,6 +269,7 @@ def _compute_correlation_at_optimal_shift_crosscor(
     shift_search_area: Float[Array, " y_dim x_dim"],
     image_config: BasicImageConfig,
     rotation_options: dict[str, Any],
+    mask: FourierMask,
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
     frequency_grid = image_config.get_frequency_grid(
         physical=False, full=True, padding=False
@@ -270,35 +277,21 @@ def _compute_correlation_at_optimal_shift_crosscor(
     rotation_op = RotateFFT(
         angle, frequency_grid, class_average.dtype, **rotation_options
     )
-    # fourier_filter = BandpassFilter(
-    #     frequency_grid_in_angstroms_or_pixels=frequency_grid,
-    #     low_frequency_cutoff=jnp.asarray(0.05),
-    #     high_frequency_cutoff=jnp.asarray(0.4),
-    #     grid_spacing=jnp.asarray(1.0),
-    # )
-    # fourier_filter = LowpassFilter(
-    #     frequency_grid_in_angstroms_or_pixels=frequency_grid,
-    #     frequency_cutoff=jnp.asarray(0.25),
-    #     grid_spacing=jnp.asarray(1.0),
-    # )
-    # rot_class_average = cxim.fftn(
-    #     cxim.pad_to_shape(cxim.ifftn(class_average), shape=image_config.padded_shape)
-    # )
-    # rot_class_average = rotation_op.mv(rot_class_average)
-    # rot_class_average = cxim.fftn(
-    #     cxim.crop_to_shape(cxim.ifftn(rot_class_average), shape=image_config.shape)
-    # )
-    rot_class_average = rotation_op.mv(class_average)
 
-    rot_class_average = rot_class_average * ctf
+    rot_class_average = rotation_op.mv(class_average)
+    rot_class_average = mask(rot_class_average * ctf)
+
+    target_image_fft_m = mask(target_image_fft)
 
     cross_corr_image = jnp.abs(
-        cxim.ifftn(target_image_fft * rot_class_average.conj())  # * fourier_filter.get())
+        cxim.ifftn(
+            target_image_fft_m * rot_class_average.conj()
+        )  # * fourier_filter.get())
     )
 
     mult_factor = target_image_fft.shape[0]
     cross_corr_image *= mult_factor**2 / (
-        jnp.linalg.norm(target_image_fft) * jnp.linalg.norm(rot_class_average) + 1e-8
+        jnp.linalg.norm(target_image_fft_m) * jnp.linalg.norm(rot_class_average) + 1e-8
     )
 
     cross_corr_image = jnp.where(shift_search_area > 1e-3, cross_corr_image, -jnp.inf)
@@ -321,6 +314,7 @@ def _compute_correlation_at_optimal_shift_batch_crosscor(
     shift_search_area: Float[Array, " y_dim x_dim"],
     image_config: BasicImageConfig,
     rotation_options: dict[str, Any],
+    mask: FourierMask,
     n_angles_in_parallel: int,
 ) -> tuple[Float[Array, " n_angles 2"], Float[Array, " n_angles"]]:
     return filter_bmap(
@@ -332,6 +326,7 @@ def _compute_correlation_at_optimal_shift_batch_crosscor(
             shift_search_area,
             image_config,
             rotation_options,
+            mask,
         ),
         angles,
         batch_size=n_angles_in_parallel,
