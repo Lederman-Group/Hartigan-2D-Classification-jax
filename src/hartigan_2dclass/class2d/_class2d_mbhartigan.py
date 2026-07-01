@@ -140,6 +140,149 @@ def linear_schedule(min_value, max_value, iteration, total_iterations):
     return max_value + t * (min_value - max_value)
 
 
+# def _run_2dclass_mbhartigan_kmeans(
+#     key: PRNGKeyArray,
+#     relion_dataset: RelionParticleDataset,
+#     subset_indices,
+#     target_box_size: int | None,
+#     whitening_filter: Float[Array, "y_dim x_dim"] | None,
+#     toolbox: Class2DToolbox,
+#     subset_batch_size: int,
+#     *,
+#     max_iters: int,
+#     diagnostic_output_dir: str | None,
+# ) -> tuple[Class2DCarry, int]:
+#     # init_resolution = 60.0
+#     # final_resolution = 6.0
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=32,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     key_assign, key_init, key_temp = jr.split(key, 3)
+
+#     print("Initializing class averages...")
+#     carry, lp_filter = toolbox.initialize_classes(
+#         key=key_init,
+#         data=data,
+#     )
+
+#     if diagnostic_output_dir is not None:
+#         class_avgs_as_array = convert_class_averages_to_array(
+#             carry["class_averages"],
+#             mask=data["mask"],
+#             lp_filter=lp_filter,
+#         )
+#         plot_class_averages(
+#             class_avgs_as_array,
+#             carry["assignments"],
+#             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+#             padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#         )
+
+#     carry = toolbox.search_angles_and_shifts(data=data, carry=carry)
+
+#     carry = toolbox.assign(
+#         data=data,
+#         carry=carry,
+#         method="lloyd",
+#         key=key_temp,
+#         uncertainty=10.0,
+#     )
+
+#     n_iters = 0
+
+#     n_images = data["images_fft"].shape[0]
+#     ordered_indices = jnp.arange(n_images)
+
+#     print("Running MB-Hartigan iterations...")
+#     for i in tqdm(range(max_iters), desc="MB-Hartigan Iterations"):
+#         key_assign, subkey = jr.split(key_assign)
+#         perm_indices = jr.permutation(subkey, ordered_indices)
+
+#         if i == max_iters // 2:
+#             data = toolbox.extract_data(
+#                 relion_dataset=relion_dataset,
+#                 indices=subset_indices,
+#                 downsample_box_size=64,
+#                 whitening_filter=whitening_filter,
+#             )
+#         for start_idx in tqdm(
+#             range(0, n_images, subset_batch_size), desc="Batch:", leave=False
+#         ):
+#             batch_indices = perm_indices[start_idx : start_idx + subset_batch_size]
+
+#             carry = toolbox.average(
+#                 data=data,
+#                 carry=carry,
+#                 centers_rhs=True if toolbox.estimates_shifts else False,
+#             )
+
+#             carry = toolbox.assign(
+#                 data=data,
+#                 carry=carry,
+#                 method="mb-hartigan",
+#                 key=subkey,
+#                 uncertainty=0.0,
+#                 # mb_subset_size=subset_batch_size,
+#                 subset_indices=batch_indices,
+#             )
+#             carry = toolbox.search_angles_and_shifts(
+#                 data=data,
+#                 carry=carry,
+#                 removes_sample_influence=False,
+#             )
+
+#         if diagnostic_output_dir is not None:
+#             class_avgs_as_array = convert_class_averages_to_array(
+#                 carry["class_averages"], mask=data["mask"]
+#             )
+#             plot_class_averages(
+#                 class_avgs_as_array,
+#                 carry["assignments"],
+#                 os.path.join(diagnostic_output_dir, f"mb_hartigan_it_{n_iters}.png"),
+#                 padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#             )
+#             # save all quantities
+#             jnp.savez(
+#                 os.path.join(
+#                     diagnostic_output_dir,
+#                     f"mb_hartigan_it_{n_iters}_quantities.npz",
+#                 ),
+#                 class_averages_rhs=carry["class_averages"].rhs,
+#                 class_averages_lhs=carry["class_averages"].lhs,
+#                 assignments=carry["assignments"],
+#                 angles=carry["angles"],
+#                 shifts=carry["shifts"],
+#                 subset_indices=subset_indices,
+#             )
+#         n_iters += 1
+
+#         # if jnp.all(carry["assignments"] == old_assignments):
+#         #     break
+#         # if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
+#         #     break
+#         # old_old_assignments = old_assignments.copy()
+#         # old_assignments = carry["assignments"].copy()
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=target_box_size,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     carry = toolbox.average(
+#         data=data,
+#         carry=carry,
+#     )
+
+#     return carry, n_iters
+
+
 def _run_2dclass_mbhartigan_kmeans(
     key: PRNGKeyArray,
     relion_dataset: RelionParticleDataset,
@@ -162,7 +305,7 @@ def _run_2dclass_mbhartigan_kmeans(
         whitening_filter=whitening_filter,
     )
 
-    key_assign, key_init, key_temp = jr.split(key, 3)
+    key_assign, key_init, key_temp, key_subset = jr.split(key, 4)
 
     print("Initializing class averages...")
     carry, lp_filter = toolbox.initialize_classes(
@@ -192,34 +335,94 @@ def _run_2dclass_mbhartigan_kmeans(
         key=key_temp,
         uncertainty=10.0,
     )
+    carry = toolbox.average(
+        data=data,
+        carry=carry,
+        centers_rhs=True if toolbox.estimates_shifts else False,
+    )
 
     n_iters = 0
 
     n_images = data["images_fft"].shape[0]
     ordered_indices = jnp.arange(n_images)
+    current_box_size = 32
+    total_particles = len(relion_dataset)
+    subset_size = len(subset_indices)
 
     print("Running MB-Hartigan iterations...")
     for i in tqdm(range(max_iters), desc="MB-Hartigan Iterations"):
         key_assign, subkey = jr.split(key_assign)
-        perm_indices = jr.permutation(subkey, ordered_indices)
 
         if i == max_iters // 2:
+            current_box_size = 64
+
             data = toolbox.extract_data(
                 relion_dataset=relion_dataset,
                 indices=subset_indices,
-                downsample_box_size=64,
+                downsample_box_size=current_box_size,
                 whitening_filter=whitening_filter,
             )
-        for start_idx in tqdm(
-            range(0, n_images, subset_batch_size), desc="Batch:", leave=False
-        ):
-            batch_indices = perm_indices[start_idx : start_idx + subset_batch_size]
 
             carry = toolbox.average(
                 data=data,
                 carry=carry,
                 centers_rhs=True if toolbox.estimates_shifts else False,
             )
+
+        key_subset, subkey = jr.split(key_subset)
+        subset_indices = jr.choice(
+            subkey,
+            total_particles,
+            (subset_size,),
+            replace=False,
+        )
+
+        data = toolbox.extract_data(
+            relion_dataset=relion_dataset,
+            indices=subset_indices,
+            downsample_box_size=current_box_size,
+            whitening_filter=whitening_filter,
+        )
+
+        carry = toolbox.search_angles_and_shifts(
+            data=data,
+            carry=carry,
+        )
+        # print(carry["shifts"])
+        carry = toolbox.assign(
+            data=data,
+            carry=carry,
+            method="lloyd",
+            key=None,
+            uncertainty=0.0,
+        )
+
+        carry = toolbox.average(
+            data=data,
+            carry=carry,
+            centers_rhs=True if toolbox.estimates_shifts else False,
+        )
+
+        # carry = toolbox.assign(
+        #     data=data,
+        #     carry=carry,
+        #     method="hartigan",
+        #     key=subkey,
+        #     uncertainty=0.0,
+        #     # mb_subset_size=subset_batch_size,
+        #     #subset_indices=batch_indices,
+        # )
+
+        # carry = toolbox.average(
+        #     data=data,
+        #     carry=carry,
+        #     centers_rhs=True if toolbox.estimates_shifts else False,
+        # )
+
+        for start_idx in tqdm(
+            range(0, n_images, subset_batch_size), desc="Batch:", leave=False
+        ):
+            batch_indices = ordered_indices[start_idx : start_idx + subset_batch_size]
 
             carry = toolbox.assign(
                 data=data,
@@ -234,6 +437,12 @@ def _run_2dclass_mbhartigan_kmeans(
                 data=data,
                 carry=carry,
                 removes_sample_influence=False,
+            )
+
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
             )
 
         if diagnostic_output_dir is not None:

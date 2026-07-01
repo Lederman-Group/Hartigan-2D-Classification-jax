@@ -11,6 +11,8 @@ from ._class2d_lloyd import (
     Lloyd2DClass as Lloyd2DClass,
 )
 from ._class2d_mbhartigan import MBHartigan2DClass as MBHartigan2DClass
+from ._class2d_mblloyd import MBLloyd2DClass as MBLloyd2DClass
+from ._class2d_online_hartigan import OnlineHartigan2DClass as OnlineHartigan2DClass
 from ._diagnostic_utils import plot_class_averages as plot_class_averages
 from ._preprocessing import DatasetPreprocessor as DatasetPreprocessor
 from ._toolbox import Class2DToolbox as Class2DToolbox

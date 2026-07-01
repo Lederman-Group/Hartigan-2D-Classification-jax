@@ -165,7 +165,7 @@ def _run_2dclass_lloyd_kmeans(
         whitening_filter=whitening_filter,
     )
 
-    key_init, key_temp = jr.split(key)
+    key_init, key_temp, key_subset = jr.split(key, 3)
     print("Initializing class averages...")
     carry, lp_filter = toolbox.initialize_classes(
         key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
@@ -195,26 +195,42 @@ def _run_2dclass_lloyd_kmeans(
         key=key_temp,
         uncertainty=10.0,
     )
+    carry = toolbox.average(
+        data=data,
+        carry=carry,
+        centers_rhs=True if toolbox.estimates_shifts else False,
+    )
 
     old_assignments = carry["assignments"].copy()
     n_iters = 0
+    current_box_size = 32
+    total_particles = len(relion_dataset)
+    subset_size = len(subset_indices)
+
+    # all_data = toolbox.extract_data(
+    #     relion_dataset=relion_dataset,
+    #     indices=np.arange(total_particles),
+    #     downsample_box_size=current_box_size,
+    #     whitening_filter=whitening_filter,
+    # )
 
     print("Running iterations...")
     for i in tqdm(range(max_iters)):
         n_iters += 1
 
-        if i == max_iters // 2:
-            data = toolbox.extract_data(
-                relion_dataset=relion_dataset,
-                indices=subset_indices,
-                downsample_box_size=64,
-                whitening_filter=whitening_filter,
-            )
+        key_subset, subkey = jr.split(key_subset)
+        subset_indices = jr.choice(
+            subkey,
+            total_particles,
+            (subset_size,),
+            replace=False,
+        )
 
-        carry = toolbox.average(
-            data=data,
-            carry=carry,
-            centers_rhs=True if toolbox.estimates_shifts else False,
+        data = toolbox.extract_data(
+            relion_dataset=relion_dataset,
+            indices=subset_indices,
+            downsample_box_size=current_box_size,
+            whitening_filter=whitening_filter,
         )
 
         carry = toolbox.search_angles_and_shifts(
@@ -229,6 +245,29 @@ def _run_2dclass_lloyd_kmeans(
             key=None,
             uncertainty=0.0,
         )
+
+        if i == max_iters // 2:
+            current_box_size = 64
+
+            data = toolbox.extract_data(
+                relion_dataset=relion_dataset,
+                indices=subset_indices,
+                downsample_box_size=current_box_size,
+                whitening_filter=whitening_filter,
+            )
+
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
+            )
+
+        else:
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
+            )
 
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(
@@ -269,3 +308,130 @@ def _run_2dclass_lloyd_kmeans(
     )
 
     return carry, n_iters
+
+
+# def _run_2dclass_lloyd_kmeans(
+#     key: PRNGKeyArray,
+#     relion_dataset: RelionParticleDataset,
+#     subset_indices,
+#     target_box_size: int | None,
+#     whitening_filter: Float[Array, "y_dim x_dim"] | None,
+#     toolbox: Class2DToolbox,
+#     *,
+#     max_iters: int,
+#     diagnostic_output_dir: str | None,
+# ) -> tuple[Class2DCarry, int]:
+#     init_resolution = 60.0
+#     # final_resolution = 6.0
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=32,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     key_init, key_temp = jr.split(key)
+#     print("Initializing class averages...")
+#     carry, lp_filter = toolbox.initialize_classes(
+#         key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
+#     )
+
+#     if diagnostic_output_dir is not None:
+#         class_avgs_as_array = convert_class_averages_to_array(
+#             carry["class_averages"],
+#             mask=data["mask"],
+#             lp_filter=lp_filter,
+#         )
+#         plot_class_averages(
+#             class_avgs_as_array,
+#             carry["assignments"],
+#             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+#             padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#         )
+
+#     print("Estimating angles for initial classes")
+#     carry = toolbox.search_angles_and_shifts(data=data, carry=carry)
+#     print("...done")
+
+#     carry = toolbox.assign(
+#         data=data,
+#         carry=carry,
+#         method="lloyd",
+#         key=key_temp,
+#         uncertainty=10.0,
+#     )
+
+#     old_assignments = carry["assignments"].copy()
+#     n_iters = 0
+
+#     print("Running iterations...")
+#     for i in tqdm(range(max_iters)):
+#         n_iters += 1
+
+#         if i == max_iters // 2:
+#             data = toolbox.extract_data(
+#                 relion_dataset=relion_dataset,
+#                 indices=subset_indices,
+#                 downsample_box_size=64,
+#                 whitening_filter=whitening_filter,
+#             )
+
+#         carry = toolbox.average(
+#             data=data,
+#             carry=carry,
+#             centers_rhs=True if toolbox.estimates_shifts else False,
+#         )
+
+#         carry = toolbox.search_angles_and_shifts(
+#             data=data,
+#             carry=carry,
+#         )
+#         # print(carry["shifts"])
+#         carry = toolbox.assign(
+#             data=data,
+#             carry=carry,
+#             method="lloyd",
+#             key=None,
+#             uncertainty=0.0,
+#         )
+
+#         if diagnostic_output_dir is not None:
+#             class_avgs_as_array = convert_class_averages_to_array(
+#                 carry["class_averages"], mask=data["mask"]
+#             )
+#             plot_class_averages(
+#                 class_avgs_as_array,
+#                 carry["assignments"],
+#                 os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
+#                 padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#             )
+#             # save all quantities
+#             jnp.savez(
+#                 os.path.join(diagnostic_output_dir, f"it_{i}_quantities.npz"),
+#                 class_averages_lhs=carry["class_averages"].lhs,
+#                 class_averages_rhs=carry["class_averages"].rhs,
+#                 assignments=carry["assignments"],
+#                 angles=carry["angles"],
+#                 shifts=carry["shifts"],
+#                 subset_indices=subset_indices,
+#             )
+
+#         if jnp.all(carry["assignments"] == old_assignments):
+#             break
+#         old_assignments = carry["assignments"].copy()
+#     print("...done")
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=target_box_size,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     carry = toolbox.average(
+#         data=data,
+#         carry=carry,
+#     )
+
+#     return carry, n_iters

@@ -2,10 +2,34 @@ import cryojax.ndimage as cxim
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
+import seaborn as sns
+from matplotlib import rcParams
+
+
+color1 = "#1f77b4"
+color2 = "#fe6100"
+
+sns.set_context("paper")
+sns.set_style("white")
+
+rcParams["font.family"] = "sans-serif"
+# set font size
+fs1 = 28
+fs2 = 23
+rcParams["font.size"] = fs1
+rcParams["axes.labelsize"] = fs1
+rcParams["axes.titlesize"] = fs1
+rcParams["xtick.labelsize"] = fs1
+rcParams["ytick.labelsize"] = fs1
+rcParams["legend.fontsize"] = fs2
 
 
 def plot_class_averages(
-    class_averages_as_array, assignments, filename=None, padding_factor=1.0, is_fft=True
+    class_averages_as_array,
+    assignments,
+    filename=None,
+    padding_factor=1.0,
+    is_fft=True,
 ):
     n_classes = class_averages_as_array.shape[0]
     class_averages_as_array = class_averages_as_array.copy()
@@ -26,7 +50,9 @@ def plot_class_averages(
     n_cols = 10
     n_rows = (n_classes + n_cols - 1) // n_cols
 
-    fig, ax = plt.subplots(n_rows, n_cols, figsize=(n_cols * 3, n_rows * 3))
+    fig, ax = plt.subplots(
+        n_rows, n_cols, figsize=(n_cols * 3, n_rows * 3), layout="constrained"
+    )
 
     populations = jnp.bincount(assignments, minlength=n_classes)
 
@@ -42,6 +68,6 @@ def plot_class_averages(
             ax.flatten()[j].axis("off")
     # do not show the plot, just save it
     if filename is not None:
-        plt.savefig(filename)
+        plt.savefig(filename, dpi=300, bbox_inches="tight")
         plt.close(fig)
     return

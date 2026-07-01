@@ -256,7 +256,7 @@ class Class2DToolbox(eqx.Module):
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        method: Literal["lloyd", "hartigan", "mb-hartigan"],
+        method: Literal["lloyd", "hartigan", "mb-hartigan", "mb-lloyd"],
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
@@ -322,6 +322,44 @@ class Class2DToolbox(eqx.Module):
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
             )
             assignments = carry["assignments"].at[subset_indices].set(tmp_assignments)
+        elif method == "mb-lloyd":
+            # assert mb_subset_size is not None, (
+            #     "Subset size must be provided for mini-batch Hartigan."
+            # )
+
+            # assert key is not None, "PRNG key must be provided for mini-batch Hartigan."
+            assert (
+                subset_indices is not None
+            ), "Subset indices must be provided for mini-batch Lloyd."
+
+            # key_temp, key_subset = jr.split(key)
+            # subset_indices = jr.choice(
+            #     key_subset,
+            #     data["images_fft"].shape[0],
+            #     (mb_subset_size,),
+            #     replace=False,
+            # )
+
+            tmp_assignments = self.assignment_tool["lloyd"](
+                data=Class2DData(
+                    images_fft=data["images_fft"][subset_indices],
+                    ctfs=data["ctfs"][subset_indices],
+                    image_config=data["image_config"],
+                    mask=data["mask"],
+                ),
+                carry=Class2DCarry(
+                    class_averages=carry["class_averages"],
+                    angles=carry["angles"][subset_indices],
+                    shifts=carry["shifts"][subset_indices],
+                    assignments=carry["assignments"][subset_indices],
+                ),
+                rotation_options=self.rotation_options,
+                key=None,  # key_temp,
+                uncertainty=0.0,  # uncertainty,
+                n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
+                n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+            )
+            assignments = carry["assignments"].at[subset_indices].set(tmp_assignments)
         else:
             raise ValueError(
                 f"Invalid assignment method: {method}. Must be 'lloyd' or 'hartigan'."
@@ -349,7 +387,7 @@ class Class2DToolbox(eqx.Module):
     ) -> Class2DCarry:
         # jax.debug.print("Reach layer 0")
 
-        angles, shifts = search_angles_and_shifts_all_images(
+        angles, shifts = search_angles_and_shifts_all_images_all_classes(
             data=data,
             carry=carry,
             se3_grid_search=self.se3_grid_search,
@@ -362,6 +400,29 @@ class Class2DToolbox(eqx.Module):
         # print("SHIFTS:    ", shifts)
         carry["angles"] = angles
         carry["shifts"] = shifts
+        return carry
+
+    def align_to_assigned_classes(
+        self, data: Class2DData, carry: Class2DCarry
+    ) -> Class2DCarry:
+        angles, shifts = search_angles_and_shifts_all_images_assigned_class(
+            data=data,
+            carry=carry,
+            se3_grid_search=self.se3_grid_search,
+            rotation_options=self.rotation_options,
+            compute_settings=self.compute_settings,
+        )
+        # print(angles, shifts)
+        carry["angles"] = (
+            carry["angles"]
+            .at[jnp.arange(data["images_fft"].shape[0]), carry["assignments"]]
+            .set(angles)
+        )
+        carry["shifts"] = (
+            carry["shifts"]
+            .at[jnp.arange(data["images_fft"].shape[0]), carry["assignments"]]
+            .set(shifts)
+        )
         return carry
 
 
@@ -466,7 +527,7 @@ def _search_angles_and_shifts_all_classes(
 
 
 @eqx.filter_jit
-def search_angles_and_shifts_all_images(
+def search_angles_and_shifts_all_images_all_classes(
     data: Class2DData,
     carry: Class2DCarry,
     se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
@@ -488,6 +549,70 @@ def search_angles_and_shifts_all_images(
             rotation_options,
             compute_settings,
             removes_sample_influence,
+        ),
+        xs=(data_vmap, carry_vmap),
+        batch_size=compute_settings["n_images_in_parallel"],
+    )
+
+
+@eqx.filter_vmap(in_axes=(DATA_VMAP_AXES, CARRY_DATA_VMAP_AXES, None, None, None))
+def _search_angles_and_shifts_to_aligned_class(
+    data: Class2DData,
+    carry: Class2DCarry,
+    se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
+    rotation_options: dict[str, Any],
+    compute_settings: ComputeSettings,
+) -> tuple[Float[Array, " n_classes"], Float[Array, "n_classes 2"]]:
+    # jax.debug.print("Reach: layer 3")
+
+    class_idx = carry["assignments"]
+
+    class_average_tmp = Class2DAverage(
+        lhs=carry["class_averages"].lhs[class_idx],
+        rhs=carry["class_averages"].rhs[class_idx],
+    )
+    class_average_as_array = convert_class_averages_to_array(
+        class_average_tmp, mask=data["mask"], lp_filter=None
+    )
+    # jax.debug.print("Class Avg Shape: {s}", s=class_average_as_array.shape)
+    angles, shifts = se3_grid_search.search(
+        data["images_fft"],
+        ctf=data["ctfs"],
+        class_average=class_average_as_array,
+        image_config=data["image_config"],
+        rotation_options=rotation_options,
+        mask=data["mask"],
+        n_angles_in_parallel=compute_settings["n_angles_in_parallel"],
+        n_shifts_in_parallel=compute_settings["n_shifts_in_parallel"],
+    )
+
+    # jax.debug.print(
+    #     "Assignment: {s}, Angles: {a}, Shifts: {sh}", s=class_idx, a=angles, sh=shifts
+    # )
+    return angles, shifts
+
+
+@eqx.filter_jit
+def search_angles_and_shifts_all_images_assigned_class(
+    data: Class2DData,
+    carry: Class2DCarry,
+    se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch,
+    rotation_options: dict[str, Any],
+    compute_settings: ComputeSettings,
+) -> tuple[Float[Array, "n_images n_classes"], Float[Array, "n_images n_classes 2"]]:
+    # jax.debug.print("Reach: layer 1")
+    data_filter_spec = make_filter_spec(data, where=where_vmap_data)
+    data_vmap, data_novmap = eqx.partition(data, data_filter_spec)
+
+    carry_data_filter_spec = make_filter_spec(carry, where=where_vmap_carry_data)
+    carry_vmap, carry_novmap = eqx.partition(carry, carry_data_filter_spec)
+    return filter_bmap(
+        lambda x: _search_angles_and_shifts_to_aligned_class(
+            eqx.combine(x[0], data_novmap),
+            eqx.combine(x[1], carry_novmap),
+            se3_grid_search,
+            rotation_options,
+            compute_settings,
         ),
         xs=(data_vmap, carry_vmap),
         batch_size=compute_settings["n_images_in_parallel"],
