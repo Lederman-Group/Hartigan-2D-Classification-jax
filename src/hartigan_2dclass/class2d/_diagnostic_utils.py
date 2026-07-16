@@ -30,6 +30,7 @@ def plot_class_averages(
     filename=None,
     padding_factor=1.0,
     is_fft=True,
+    sorts_by_population=True,
 ):
     n_classes = class_averages_as_array.shape[0]
     class_averages_as_array = class_averages_as_array.copy()
@@ -47,7 +48,7 @@ def plot_class_averages(
             class_averages_as_array, original_shape
         )
 
-    n_cols = 10
+    n_cols = min(10, n_classes)
     n_rows = (n_classes + n_cols - 1) // n_cols
 
     fig, ax = plt.subplots(
@@ -56,7 +57,10 @@ def plot_class_averages(
 
     populations = jnp.bincount(assignments, minlength=n_classes)
 
-    sort_idxs = jnp.argsort(populations, descending=True)
+    if sorts_by_population:
+        sort_idxs = jnp.argsort(populations, descending=True)
+    else:
+        sort_idxs = jnp.arange(n_classes)
 
     for i in range(n_classes):
         ax.flatten()[i].imshow(class_averages_as_array[sort_idxs[i]], cmap="gray_r")

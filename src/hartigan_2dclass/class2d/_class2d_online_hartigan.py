@@ -242,13 +242,20 @@ def _run_2dclass_online_hartigan_kmeans(
         )
 
         for j in tqdm(range(0, n_images), desc="Online iteration", leave=False):
-            carry_tmp = carry.copy()
-            carry_tmp["assignments"] = carry_tmp["assignments"].at[j].set(-1)
-
             # Compute unbiased averages
             carry_tmp = toolbox.average(
-                data=data,
-                carry=carry_tmp,
+                data=Class2DData(
+                    images_fft=jnp.delete(data["images_fft"], j, axis=0),
+                    ctfs=jnp.delete(data["ctfs"], j, axis=0),
+                    image_config=data["image_config"],
+                    mask=data["mask"],
+                ),
+                carry=Class2DCarry(
+                    assignments=jnp.delete(carry["assignments"], j, axis=0),
+                    angles=jnp.delete(carry["angles"], j, axis=0),
+                    shifts=jnp.delete(carry["shifts"], j, axis=0),
+                    class_averages=carry["class_averages"],
+                ),
                 centers_rhs=True if toolbox.estimates_shifts else False,
             )
 
@@ -264,9 +271,9 @@ def _run_2dclass_online_hartigan_kmeans(
 
             # Align sample to all classes
             carry_single = Class2DCarry(
-                assignments=carry_tmp["assignments"][j : j + 1],
-                angles=carry_tmp["angles"][j : j + 1],
-                shifts=carry_tmp["shifts"][j : j + 1],
+                assignments=jnp.array([-1]).reshape(1),
+                angles=jnp.zeros((1, toolbox.n_classes)),
+                shifts=jnp.zeros((1, toolbox.n_classes, 2)),
                 class_averages=carry_tmp["class_averages"],
             )
 
@@ -291,13 +298,19 @@ def _run_2dclass_online_hartigan_kmeans(
             )
 
             carry = Class2DCarry(
-                assignments=carry_tmp["assignments"]
+                assignments=carry["assignments"]
                 .at[j]
                 .set(carry_single["assignments"][0]),
-                angles=carry_tmp["angles"].at[j].set(carry_single["angles"][0]),
-                shifts=carry_tmp["shifts"].at[j].set(carry_single["shifts"][0]),
-                class_averages=carry_tmp["class_averages"],
+                angles=carry["angles"].at[j].set(carry_single["angles"][0]),
+                shifts=carry["shifts"].at[j].set(carry_single["shifts"][0]),
+                class_averages=carry["class_averages"],
             )
+
+        carry = toolbox.average(
+            data=data,
+            carry=carry,
+            centers_rhs=True if toolbox.estimates_shifts else False,
+        )
 
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(

@@ -302,6 +302,7 @@ def _run_2dclass_mbhartigan_kmeans(
         relion_dataset=relion_dataset,
         indices=subset_indices,
         downsample_box_size=32,
+        # downsample_box_size=target_box_size,
         whitening_filter=whitening_filter,
     )
 
@@ -381,6 +382,7 @@ def _run_2dclass_mbhartigan_kmeans(
             relion_dataset=relion_dataset,
             indices=subset_indices,
             downsample_box_size=current_box_size,
+            # downsample_box_size=target_box_size,
             whitening_filter=whitening_filter,
         )
 
@@ -388,7 +390,7 @@ def _run_2dclass_mbhartigan_kmeans(
             data=data,
             carry=carry,
         )
-        # print(carry["shifts"])
+
         carry = toolbox.assign(
             data=data,
             carry=carry,
@@ -403,26 +405,28 @@ def _run_2dclass_mbhartigan_kmeans(
             centers_rhs=True if toolbox.estimates_shifts else False,
         )
 
-        # carry = toolbox.assign(
-        #     data=data,
-        #     carry=carry,
-        #     method="hartigan",
-        #     key=subkey,
-        #     uncertainty=0.0,
-        #     # mb_subset_size=subset_batch_size,
-        #     #subset_indices=batch_indices,
-        # )
-
-        # carry = toolbox.average(
-        #     data=data,
-        #     carry=carry,
-        #     centers_rhs=True if toolbox.estimates_shifts else False,
-        # )
-
         for start_idx in tqdm(
             range(0, n_images, subset_batch_size), desc="Batch:", leave=False
         ):
             batch_indices = ordered_indices[start_idx : start_idx + subset_batch_size]
+
+            # carry = Class2DCarry(
+            #     assignments=carry["assignments"]
+            #     .at[batch_indices]
+            #     .set(
+            #         jnp.ones(batch_indices.shape[0], dtype=carry["assignments"].dtype)
+            #         * -1
+            #     ),
+            #     class_averages=carry["class_averages"],
+            #     angles=carry["angles"],
+            #     shifts=carry["shifts"],
+            # )
+
+            # carry = toolbox.average(
+            #     data=data,
+            #     carry=carry,
+            #     centers_rhs=False,  # True if toolbox.estimates_shifts else False,
+            # )
 
             carry = toolbox.assign(
                 data=data,
@@ -430,15 +434,25 @@ def _run_2dclass_mbhartigan_kmeans(
                 method="mb-hartigan",
                 key=subkey,
                 uncertainty=0.0,
-                # mb_subset_size=subset_batch_size,
                 subset_indices=batch_indices,
             )
+
+            # Update centers
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
+            )
+
+            # Re-align for next iteration
             carry = toolbox.search_angles_and_shifts(
                 data=data,
                 carry=carry,
+                # subset_indices=batch_indices,
                 removes_sample_influence=False,
             )
 
+            # update centers again after re-alignment
             carry = toolbox.average(
                 data=data,
                 carry=carry,

@@ -7,15 +7,14 @@ import cryojax.simulator as cxs
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from cryojax.dataset import (
-    ParticleParameterInfo,
-    RelionParticleParameterFile,
-    RelionParticleStackDataset,
-    simulate_particle_stack,
-)
 from cryojax.io import read_array_from_mrc
 from cryojax.ndimage import CircularCosineMask, FourierGaussian
 from cryojax.rotations import SO3
+from cryospax import (
+    RelionParticleDataset,
+    RelionParticleParameterFile,
+    simulate_particle_stack,
+)
 from jaxtyping import Array, Float, PRNGKeyArray
 
 
@@ -46,14 +45,14 @@ def make_relion_parameter_file(
     parameter_file = RelionParticleParameterFile(
         path_to_starfile=config["path_to_starfile"],
         mode="w",
-        exists_ok=config["overwrite"],
+        exist_ok=config["overwrite"],
     )
     parameter_file.append(particle_parameters)
 
     return parameter_file
 
 
-def simulate_relion_dataset(config: dict) -> RelionParticleStackDataset:
+def simulate_relion_dataset(config: dict) -> RelionParticleDataset:
     os.makedirs(config["path_to_relion_project"], exist_ok=True)
 
     seed = config["rng_seed"]
@@ -85,7 +84,9 @@ def simulate_relion_dataset(config: dict) -> RelionParticleStackDataset:
         volume = cxs.FourierVoxelGridVolume.from_real_voxel_grid(real_voxel_grid)
 
     mask = CircularCosineMask(
-        coordinate_grid=parameter_file[0]["image_config"].coordinate_grid_in_pixels,
+        coordinate_grid=parameter_file[0]["image_config"].get_coordinate_grid(
+            physical=False
+        ),
         radius=config["mask_radius"],
         rolloff_width=config["mask_rolloff_width"],
     )
@@ -113,14 +114,14 @@ def _simulate_relion_dataset(
     images_per_file: int,
     volume: cxs.GaussianMixtureVolume | cxs.FourierVoxelGridVolume,
     mask: CircularCosineMask,
-    noise_snr_range: List[Float],
+    noise_snr_range: List[float],
     data_sign: Literal["dark-on-light", "light-on-dark"],
     applies_noise: bool = True,
     applies_ctf: bool = True,
     *,
     overwrite: bool = False,
     batch_size: int = 1,
-) -> RelionParticleStackDataset:
+) -> RelionParticleDataset:
     # generate random keys
     key_snr, key_noise = jax.random.split(key, 2)
 
@@ -142,7 +143,7 @@ def _simulate_relion_dataset(
         snr_per_image,
     )
 
-    relion_dataset = RelionParticleStackDataset(
+    relion_dataset = RelionParticleDataset(
         parameter_file=parameter_file,
         path_to_relion_project=path_to_relion_project,
         mode="w",
@@ -151,7 +152,7 @@ def _simulate_relion_dataset(
 
     simulate_particle_stack(
         dataset=relion_dataset,
-        simulate_fn=_simulate_image_with_white_gaussian_noise,
+        simulate_fn=simulate_image_with_white_gaussian_noise,
         constant_args=constant_args,
         per_particle_args=per_particle_args,
         images_per_file=images_per_file,
@@ -164,7 +165,7 @@ def _simulate_relion_dataset(
 
 
 @eqx.filter_vmap(in_axes=(0, None))
-def _make_particle_parameters(key: PRNGKeyArray, config: dict) -> ParticleParameterInfo:
+def _make_particle_parameters(key: PRNGKeyArray, config: dict):
     """
     WARNING: this function assumes the `config` has been validated
     by `cryojax_ensemble_refinement.internal.GeneratorConfig`.
@@ -287,24 +288,23 @@ def _make_particle_parameters(key: PRNGKeyArray, config: dict) -> ParticleParame
         envelope=envelope,
     )
 
-    relion_particle_parameters = ParticleParameterInfo(
+    relion_particle_parameters = dict(
         image_config=image_config,
         pose=pose,
         transfer_theory=transfer_theory,
-        metadata=None,
     )
     return relion_particle_parameters
 
 
-def _simulate_image_with_white_gaussian_noise(
-    particle_parameters: ParticleParameterInfo,
+def simulate_image_with_white_gaussian_noise(
+    particle_parameters,
     constant_args: Tuple[
         cxs.AbstractVolumeRepresentation, CircularCosineMask, float, bool, bool
     ],
-    per_particle_args: Tuple[PRNGKeyArray, Float],
+    per_particle_args: Tuple[PRNGKeyArray, float],
 ) -> Float[
     Array,
-    "{relion_particle_stack.config.y_dim} {relion_particle_stack.config.x_dim}",  # noqa
+    "y_dim x_dim",  # noqa
 ]:
     """
     Simulates an image given the particle parameters, volume,

@@ -150,10 +150,12 @@ def _run_2dclass_mblloyd_kmeans(
     # init_resolution = 60.0
     # final_resolution = 6.0
 
+    current_box_size = 32
     data = toolbox.extract_data(
         relion_dataset=relion_dataset,
         indices=subset_indices,
-        downsample_box_size=32,
+        downsample_box_size=current_box_size,
+        # downsample_box_size=target_box_size,
         whitening_filter=whitening_filter,
     )
 
@@ -197,7 +199,6 @@ def _run_2dclass_mblloyd_kmeans(
 
     n_images = data["images_fft"].shape[0]
     ordered_indices = jnp.arange(n_images)
-    current_box_size = 32
     total_particles = len(relion_dataset)
     subset_size = len(subset_indices)
 
@@ -233,6 +234,7 @@ def _run_2dclass_mblloyd_kmeans(
             relion_dataset=relion_dataset,
             indices=subset_indices,
             downsample_box_size=current_box_size,
+            # downsample_box_size=target_box_size,
             whitening_filter=whitening_filter,
         )
 
@@ -266,8 +268,12 @@ def _run_2dclass_mblloyd_kmeans(
                 method="mb-lloyd",
                 key=subkey,
                 uncertainty=0.0,
-                # mb_subset_size=subset_batch_size,
                 subset_indices=batch_indices,
+            )
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
             )
             carry = toolbox.search_angles_and_shifts(
                 data=data,

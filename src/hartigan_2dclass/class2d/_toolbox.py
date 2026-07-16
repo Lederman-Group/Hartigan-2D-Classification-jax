@@ -383,23 +383,45 @@ class Class2DToolbox(eqx.Module):
         data: Class2DData,
         carry: Class2DCarry,
         *,
+        subset_indices: NDArrayLike | None = None,
         removes_sample_influence: bool = False,
     ) -> Class2DCarry:
         # jax.debug.print("Reach layer 0")
 
-        angles, shifts = search_angles_and_shifts_all_images_all_classes(
-            data=data,
-            carry=carry,
-            se3_grid_search=self.se3_grid_search,
-            rotation_options=self.rotation_options,
-            compute_settings=self.compute_settings,
-            removes_sample_influence=removes_sample_influence,
-        )
+        if subset_indices is not None:
+            angles, shifts = search_angles_and_shifts_all_images_all_classes(
+                data=Class2DData(
+                    images_fft=data["images_fft"][subset_indices],
+                    ctfs=data["ctfs"][subset_indices],
+                    image_config=data["image_config"],
+                    mask=data["mask"],
+                ),
+                carry=Class2DCarry(
+                    class_averages=carry["class_averages"],
+                    angles=carry["angles"][subset_indices],
+                    shifts=carry["shifts"][subset_indices],
+                    assignments=carry["assignments"][subset_indices],
+                ),
+                se3_grid_search=self.se3_grid_search,
+                rotation_options=self.rotation_options,
+                compute_settings=self.compute_settings,
+                removes_sample_influence=removes_sample_influence,
+            )
 
-        # print("ANGLES:    ", angles)
-        # print("SHIFTS:    ", shifts)
-        carry["angles"] = angles
-        carry["shifts"] = shifts
+            carry["angles"] = carry["angles"].at[subset_indices].set(angles)
+            carry["shifts"] = carry["shifts"].at[subset_indices].set(shifts)
+        else:
+            angles, shifts = search_angles_and_shifts_all_images_all_classes(
+                data=data,
+                carry=carry,
+                se3_grid_search=self.se3_grid_search,
+                rotation_options=self.rotation_options,
+                compute_settings=self.compute_settings,
+                removes_sample_influence=removes_sample_influence,
+            )
+
+            carry["angles"] = angles
+            carry["shifts"] = shifts
         return carry
 
     def align_to_assigned_classes(
