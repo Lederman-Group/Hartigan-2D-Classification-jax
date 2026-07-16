@@ -11,9 +11,8 @@ from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float
 from tqdm import tqdm
 
+from hartigan_2dclass.core import Class2DData
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT
-
-from ._utility_classes import Class2DData
 
 
 class DatasetPreprocessor(eqx.Module):
@@ -308,97 +307,6 @@ def _compute_binned_powerspectrum_stack(
         fourier_image_stack, radial_frequency_grid
     )
     return binned_powerspectrum_stack, frequency_bins
-
-
-# def _compute_whitening_filter(
-#     relion_dataset: RelionParticleDataset,
-#     n_images_in_parallel: int,
-#     target_box_size: int | None,
-#     *,
-#     interpolation_mode: str,
-#     outputs_squared: bool,
-# ):
-
-#     image_config = relion_dataset.parameter_file[0]["image_config"]
-#     if target_box_size is not None:
-#         image_config = _get_downsampled_image_config(image_config, target_box_size)
-
-#     frequency_grid = image_config.get_frequency_grid(physical=False)
-#     coordinate_grid = image_config.get_coordinate_grid(physical=False)
-#     radial_frequency_grid = jnp.linalg.norm(frequency_grid, axis=-1)
-
-#     corner_mask = (
-#         1
-#         - cxim.CircularCosineMask(
-#             coordinate_grid,
-#             radius=image_config.shape[0] * 0.5,
-#             rolloff_width=0.1,
-#         ).get()
-#     )
-#     n_images = len(relion_dataset)
-
-#     # compute for one image to check the shape
-#     tmp_image = jnp.asarray(relion_dataset[0]["images"][None, ...])
-#     if target_box_size is not None:
-#         tmp_image, _ = _downsample_images(
-#             tmp_image,
-#             image_config,
-#             target_box_size=target_box_size,
-#             n_images_in_parallel=n_images_in_parallel,
-#         )
-#     tmp_powerspectrum_stack, frequency_bins = _compute_binned_powerspectrum_stack(
-#         tmp_image, frequency_grid, corner_mask
-#     )
-#     binned_power_spectrum = jnp.zeros((tmp_powerspectrum_stack.shape[1],))
-#     for i in tqdm(
-#         range(0, n_images, n_images_in_parallel),
-#         desc="Computing whitening filter",
-#         unit="batch",
-#     ):
-#         batch_indices = np.arange(i, min(i + n_images_in_parallel, n_images))
-#         stack = relion_dataset[batch_indices]
-#         images = jnp.asarray(stack["images"])
-#         if target_box_size is not None:
-#             images, _ = _downsample_images(
-#                 images,
-#                 image_config,
-#                 target_box_size=target_box_size,
-#                 n_images_in_parallel=n_images_in_parallel,
-#             )
-
-#         tmp_powerspectrum_stack, frequency_bins = _compute_binned_powerspectrum_stack(
-#             images, frequency_grid, corner_mask
-#         )
-#         binned_power_spectrum += jnp.sum(tmp_powerspectrum_stack, axis=0)
-
-#     binned_powerspectrum = binned_power_spectrum / n_images
-
-#     # Put onto a grid
-#     binned_powerspectrum_on_grid = cxim.radial_average_to_grid(
-#         binned_powerspectrum,
-#         frequency_bins,
-#         radial_frequency_grid,
-#         interpolation_mode=interpolation_mode,
-#     )
-#     new_shape = image_config.shape
-#     # Compute inverse square root (or inverse square)
-#     inverse_fn = jax.lax.reciprocal if outputs_squared else jax.lax.rsqrt
-#     whitening_filter = jnp.where(
-#         jnp.isclose(binned_powerspectrum_on_grid, 0.0),
-#         0.0,
-#         inverse_fn(binned_powerspectrum_on_grid),
-#     )
-#     # Set zero mode to 0, defining the filter to zero out these modes
-#     whitening_filter = whitening_filter.at[0, 0].set(0.0)
-#     # If the image size is even, there can be an issue with the nyquist corner
-#     if new_shape[0] % 2 == 0 and new_shape[1] % 2 == 0:
-#         whitening_filter =
-# whitening_filter.at[new_shape[0] // 2, new_shape[1] // 2].set(
-#             0.0
-#         )
-
-#     whitening_filter = cxim.fftn(cxim.irfftn(whitening_filter))
-#     return whitening_filter
 
 
 def _compute_whitening_filter(

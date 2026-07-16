@@ -8,9 +8,15 @@ from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Complex, Float, Int
 
-from hartigan_2dclass.operators import PhaseShiftFFT, RotateFFT
+from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
+from hartigan_2dclass.operators import (
+    FourierMask,
+    LowpassFilter,
+    PhaseShiftFFT,
+    RotateFFT,
+)
 
-from ._utility_classes import Class2DAverage, Class2DCarry, Class2DData
+from ..jax_util import safe_divide
 
 
 class Class2DAveraging(eqx.Module):
@@ -106,10 +112,6 @@ def _adj_rotate_and_translate_image(
     shift_op = PhaseShiftFFT(
         offset=shift, frequency_grid=frequency_grid / image_config.pixel_size
     )
-    # transf_image = cxim.fftn(
-    #     cxim.pad_to_shape(cxim.ifftn(image_fft), image_config.padded_shape)
-    # )
-    # transf_image = shift_op.adj_mv(transf_image)
     transf_image = shift_op.adj_mv(image_fft)
 
     rotation_op = RotateFFT(
@@ -121,9 +123,6 @@ def _adj_rotate_and_translate_image(
         cval=rotation_options["cval"],
     )
     transf_image = rotation_op.adj_mv(transf_image)
-    # transf_image = cxim.ifftn(
-    #     cxim.crop_to_shape(cxim.fftn(transf_image), shape=image_config.shape)
-    # )
 
     return transf_image
 
@@ -155,23 +154,15 @@ def _adj_rotate_image(
     frequency_grid = image_config.get_frequency_grid(
         physical=False, padding=False, full=True
     )
-    # transf_image = cxim.fftn(
-    #     cxim.pad_to_shape(cxim.ifftn(image_fft), image_config.padded_shape)
-    # )
     rotation_op = RotateFFT(
         angle,
         frequency_grid,
-        # dtype=transf_image.dtype,
         dtype=image_fft.dtype,
         mode=rotation_options["mode"],
         order=rotation_options["order"],
         cval=rotation_options["cval"],
     )
-    # transf_image = rotation_op.adj_mv(transf_image)
     transf_image = rotation_op.adj_mv(image_fft)
-    # transf_image = cxim.ifftn(
-    #     cxim.crop_to_shape(cxim.fftn(transf_image), shape=image_config.shape)
-    # )
 
     return transf_image
 
@@ -227,7 +218,7 @@ def _compute_class_avg(
 
     coordinate_grid = image_config.get_coordinate_grid(physical=False)
 
-    class_avg = _safe_divide(class_avg_rhs, class_avg_lhs)
+    class_avg = safe_divide(class_avg_rhs, class_avg_lhs)
 
     if centers_rhs:
         com = _compute_image_com(class_avg, coordinate_grid=coordinate_grid)
@@ -243,49 +234,14 @@ def _compute_class_avg(
     return Class2DAverage(lhs=class_avg_lhs, rhs=class_avg_rhs), com
 
 
-def _safe_divide(
-    numerator: Complex[Array, "y_dim x_dim"], denominator: Complex[Array, "y_dim x_dim"]
-) -> Complex[Array, "y_dim x_dim"]:
-    return jax.lax.cond(
-        jnp.isclose(denominator, 0.0).all(),
-        lambda: jnp.zeros_like(numerator),
-        lambda: numerator / (denominator + 1e-6),
-    )
-
-
-# def _compute_image_com(
-#     image_fft: Complex[Array, "y_dim x_dim"],
-#     coordinate_grid: Float[Array, "y_dim x_dim 2"],
-# ) -> Float[Array, "2"]:
-#     image = -cxim.ifftn(image_fft).real
-#     image = jnp.maximum(image, -0.3 * image.max())
-#     weights = jnp.maximum(image, 0.0)
-
-#     # weights = (image * jnp.conj(image)).real
-
-#     total_weight = weights.sum()
-#     safe_weight = jnp.where(total_weight > 1e-8, total_weight, 1.0)
-
-#     x_center = (weights * coordinate_grid[..., 0]).sum() / safe_weight
-#     y_center = (weights * coordinate_grid[..., 1]).sum() / safe_weight
-
-#     return jnp.array([x_center, y_center])
-
-
 def _compute_image_com(
     image_fft: Complex[Array, "y_dim x_dim"],
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
 ) -> Float[Array, "2"]:
-    # image = -cxim.ifftn(image_fft).real
-    # image = jnp.maximum(image, -0.3 * image.max())
-    # weights = jnp.maximum(image, 0.0)
-
     image = cxim.ifftn(image_fft)
     weights = jnp.abs(image)
     weights_mask = jnp.where(weights < 0.2 * weights.max(), 0.0, 1.0)
     weights = weights * weights_mask
-
-    # weights = (image * jnp.conj(image)).real
 
     mass = weights.sum() + 1e-8
 
@@ -314,3 +270,31 @@ def _center_image(
     # cxim.crop_to_shape(transf_image, shape=image_config.shape)
     # )
     return transf_image
+
+
+@eqx.filter_jit
+def _compute_class_averages(
+    class_average: Class2DAverage,
+    mask: FourierMask | None,
+    lp_filter: LowpassFilter | None,
+) -> Complex[Array, "y_dim x_dim"]:
+    class_average_array = safe_divide(class_average.rhs, class_average.lhs)
+    if lp_filter is not None:
+        class_average_array = lp_filter(class_average_array)
+    if mask is not None:
+        class_average_array = mask(class_average_array)
+    return class_average_array
+
+
+def convert_class_averages_to_array(
+    class_averages: Class2DAverage,
+    *,
+    mask: FourierMask | None = None,
+    lp_filter: LowpassFilter | None = None,
+) -> Complex[Array, "n_classes y_dim x_dim"]:
+    if class_averages.lhs.ndim == 3:
+        return eqx.filter_vmap(_compute_class_averages, in_axes=(0, None, None))(
+            class_averages, mask, lp_filter
+        )
+    else:
+        return _compute_class_averages(class_averages, mask, lp_filter)

@@ -8,11 +8,10 @@ from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
 from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 
+from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
-from .._averaging import Class2DAverage
-from .._utility_classes import Class2DCarry, Class2DData
-from .._utils import convert_class_averages_to_array
+from ._utils import convert_class_averages_to_array
 from .base_assignment import BaseClassAssignment
 
 

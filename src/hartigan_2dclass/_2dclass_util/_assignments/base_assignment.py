@@ -4,7 +4,7 @@ from typing import Any
 import equinox as eqx
 from jaxtyping import Array, Int, PRNGKeyArray
 
-from .._utility_classes import Class2DCarry, Class2DData
+from hartigan_2dclass.core import Class2DCarry, Class2DData
 
 
 class BaseClassAssignment(eqx.Module, strict=True):
