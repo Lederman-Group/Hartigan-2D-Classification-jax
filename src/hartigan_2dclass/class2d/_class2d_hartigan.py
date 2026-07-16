@@ -1,454 +1,477 @@
-from typing import Literal
+import os
+import pathlib
+import shutil
 
 import cryojax.ndimage as cxim
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import jax.random as jr
-from cryojax.jax_util import filter_bmap
-from cryojax.simulator import BasicImageConfig
-from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
+import numpy as np
+from cryospax import RelionParticleDataset
+from jaxtyping import Array, Float, PRNGKeyArray
 from tqdm import tqdm
 
-from hartigan_2dclass.grid_search import (
-    FourierSpaceHierarchicalAngleSearch,
-)
-from hartigan_2dclass.operators import FourierMask, RotateFFT
-
-from ._assignment import BaseClassAssignment, LloydClusterAssigner
-from ._averaging import Class2DAverage, Class2DAveraging
-from ._base_classes import Abstract2DClass
-from ._grid_search_utils import vmaped_angle_search_with_ctf
-from ._init_strategies import initialize_classes
-from ._jax_util import (
-    _compute_mv,
-)
+from ._base_classes import Class2DSolution
+from ._compute_final_classes import compute_final_classes
+from ._diagnostic_utils import plot_class_averages
+from ._toolbox import Class2DToolbox
+from ._utility_classes import Class2DCarry
+from ._utils import convert_class_averages_to_array
 
 
-@eqx.filter_jit
-@eqx.filter_vmap(in_axes=(0, 0, 0, 0, None, None, None, None))
-@eqx.filter_vmap(in_axes=(None, None, None, 0, 0, 0, None, None))
-def vmaped_angle_search_with_ctf_hart(
-    image: Complex[Array, " y_dim x_dim"],
-    ctf: Float[Array, " y_dim x_dim"],
-    assignment: Int[Array, ""],
-    angle: Float[Array, ""],
-    class_average: Class2DAveraging,
-    class_idx: Int[Array, ""],
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
-    mask_operator: FourierMask,
-) -> Float[Array, ""]:
-    mult_fact = jax.lax.cond(
-        class_idx != assignment,
-        lambda _: 0.0,
-        lambda _: -1.0,
-        operand=None,
-    )
-    rotation_op = RotateFFT(angle, angle_grid_search.frequency_grid, dtype=image.dtype)
-    adj_ctf2 = _compute_mv(angle, jnp.abs(ctf) ** 2, angle_grid_search.frequency_grid)
-
-    pert_class_avg = Class2DAverage(
-        lhs=class_average.lhs + mult_fact * adj_ctf2,
-        rhs=class_average.rhs + mult_fact * rotation_op.adj_mv(ctf * image),
-    ).get(mask_operator)
-
-    return angle_grid_search.search(image, pert_class_avg, ctf)
-
-
-class HartiganClusterAssigner(BaseClassAssignment):
-    """Class for assigning clusters in K-means clustering using Hartigan's algorithm."""
-
-    frequency_grid: Float[Array, "y_dim x_dim 2"]
-    mask_operator: FourierMask
-
-    def __call__(
-        self,
-        images: Complex[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
-        angles: Float[Array, "n_images n_classes"],
-        mra_class_avgs: Class2DAverage,
-        curr_assignments: Int[Array, " n_images"],
-        n_classes: int,
-        *,
-        n_images_in_parallel: int = 1,
-    ) -> Int[Array, " n_images"]:
-        return _compute_assignments_bhartigan(
-            images,
-            ctfs,
-            angles,
-            mra_class_avgs,
-            curr_assignments,
-            n_classes,
-            self.frequency_grid,
-            self.mask_operator,
-            n_images_in_parallel=n_images_in_parallel,
-        )
-
-
-class Hartigan2DClass(Abstract2DClass):
+class Hartigan2DClass(eqx.Module):
     max_iters: int
     batch_size_per_class: int
-    n_classes: int
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch
+    toolbox: Class2DToolbox
 
     def __init__(
         self,
         max_iters: int,
         batch_size_per_class: int,
-        n_classes: int,
-        angle_grid_search: FourierSpaceHierarchicalAngleSearch,
+        toolbox: Class2DToolbox,
     ):
         self.max_iters = max_iters
         self.batch_size_per_class = batch_size_per_class
-        self.n_classes = n_classes
-        self.angle_grid_search = angle_grid_search
+        self.toolbox = toolbox
 
     def fit(
         self,
         key: PRNGKeyArray,
-        images: Float[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
-        mask_operator: FourierMask,
-        image_config: BasicImageConfig,
-        init_method: Literal["kmeans++", "random centers", "random partition"],
+        relion_dataset: RelionParticleDataset,
+        downsample_box_size: int | None,
+        whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
         *,
-        n_images_in_parallel: int = 1,
-    ):
-        # Load
-        images = cxim.fftn(images, axes=(-2, -1))
-        key_data, key_init = jr.split(key)
-        frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+        diagnostic_output_dir: str | None = None,
+    ) -> Class2DSolution:
+        key, key_data = jr.split(key)
+        n_images = len(relion_dataset)
 
-        subset_size = self.n_classes * self.batch_size_per_class
-        if subset_size < images.shape[0]:
-            images_subset_idx = jr.choice(
-                key_data,
-                images.shape[0],
-                (subset_size,),
-                replace=False,
+        # Check if diagnostic output dir exists, if not create it
+        if diagnostic_output_dir is not None:
+            # delete if it exists
+            if pathlib.Path(diagnostic_output_dir).exists():
+                shutil.rmtree(diagnostic_output_dir)
+            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
+
+        subset_size = self.toolbox.n_classes * self.batch_size_per_class
+        if subset_size < n_images:
+            images_subset_idx = np.asarray(
+                jr.choice(
+                    key_data,
+                    n_images,
+                    (subset_size,),
+                    replace=False,
+                )
             )
-            images_subset = images[images_subset_idx]
-            ctfs_subset = ctfs[images_subset_idx]
         else:
-            images_subset = images
-            ctfs_subset = ctfs
+            images_subset_idx = np.arange(n_images)
 
-        lloyd_assigner = LloydClusterAssigner(
-            frequency_grid=frequency_grid,
-            mask_operator=mask_operator,
-        )
-        class2d_averaging = Class2DAveraging(
-            n_classes=self.n_classes,
-            frequency_grid=frequency_grid,
-        )
-        hart_assigner = HartiganClusterAssigner(
-            frequency_grid=frequency_grid,
-            mask_operator=mask_operator,
-        )
+        # if whitening_filter is None:
+        #     whitening_filter = self.toolbox.compute_whitening_filter(
+        #         relion_dataset=relion_dataset,
+        #         downsample_box_size=downsample_box_size,
+        #         n_images_in_parallel=2000,
+        #     )
 
-        initial_class_avgs = initialize_classes(
-            init_method=init_method,
-            key=key_init,
-            images=images_subset,
-            ctfs=ctfs_subset,
-            n_classes=self.n_classes,
-            angle_grid_search=self.angle_grid_search,
-            mask_operator=mask_operator,
-            class2d_averaging=class2d_averaging,
-            lloyd_assigner=lloyd_assigner,
-            image_config=image_config,
-            n_images_in_parallel=n_images_in_parallel,
-        )
-        # angles = jnp.zeros((images.shape[0], self.n_classes))
-
-        class_averages, assignments, n_iters = _run_2dclass_hartigan_kmeans(
-            images_subset,
-            ctfs_subset,
-            initial_class_avgs,
-            lloyd_assigner,
-            hart_assigner,
-            class2d_averaging,
-            mask_operator=mask_operator,
-            angle_grid_search=self.angle_grid_search,
+        print("Running Hartigan's algorithm for 2D classification...")
+        phase1_carry, n_iters = _run_2dclass_hartigan_kmeans(
+            key=key,
+            relion_dataset=relion_dataset,
+            subset_indices=images_subset_idx,
+            target_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
+            toolbox=self.toolbox,
             max_iters=self.max_iters,
-            n_images_in_parallel=n_images_in_parallel,
+            diagnostic_output_dir=diagnostic_output_dir,
         )
 
         print("Computing final class averages and assignments...")
-        class_averages, assignments, angles = _compute_final_classes(
-            images,
-            ctfs,
-            class_averages,
-            lloyd_assigner,
-            class2d_averaging,
-            angle_grid_search=self.angle_grid_search,
-            n_images_in_parallel=n_images_in_parallel,
+        phase2_carry = compute_final_classes(
+            relion_dataset=relion_dataset,
+            carry=phase1_carry,
+            toolbox=self.toolbox,
+            downsample_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
         )
 
-        class_averages = cxim.ifftn(class_averages, axes=(-2, -1)).real
-        return class_averages, assignments, n_iters, angles
-
-
-#### Assignment utils ####
-def _compute_hartigan_score_single(
-    image: Complex[Array, "y_dim x_dim"],
-    ctf: Float[Array, "y_dim x_dim"],
-    angle: Float[Array, ""],
-    class_average: Class2DAverage,
-    class_idx: Int[Array, ""],
-    assignment: Int[Array, ""],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
-    mask_operator: FourierMask,
-):
-    sign = jax.lax.cond(
-        class_idx != assignment,
-        lambda _: 1.0,
-        lambda _: -1.0,
-        operand=None,
-    )
-    rotation_op = RotateFFT(angle, frequency_grid, dtype=image.dtype)
-    adj_ctf2 = _compute_mv(angle, jnp.abs(ctf) ** 2, frequency_grid)
-
-    pert_class_avg = Class2DAverage(
-        lhs=class_average.lhs + sign * adj_ctf2,
-        rhs=class_average.rhs + sign * rotation_op.adj_mv(ctf * image),
-    ).get(mask_operator)
-
-    perturbation_norm = jnp.sum(
-        jnp.abs(
-            jnp.sqrt(class_average.lhs)
-            * (class_average.get(mask_operator) - pert_class_avg)
+        class_averages_fft = convert_class_averages_to_array(
+            phase2_carry["class_averages"],
+            # mask=class2d_data["mask"],
         )
-        ** 2,
-        axis=(-2, -1),
-    )
 
-    distance_to_perturbed = jnp.sum(
-        jnp.abs(image - mask_operator(ctf * rotation_op.mv(pert_class_avg))) ** 2,
-        axis=(-2, -1),
-    )
+        class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
 
-    # distance_to_perturbed = jnp.sum(
-    #     jnp.abs(mask_operator(image - ctf * rotation_op.mv(pert_class_avg))) ** 2,
-    #     axis=(-2, -1),
-    # )
+        if diagnostic_output_dir is not None:
+            plot_class_averages(
+                class_averages,
+                phase2_carry["assignments"],
+                os.path.join(diagnostic_output_dir, "final_class_averages.png"),
+                is_fft=False,
+                padding_factor=self.toolbox.dataset_preprocessor.padding_factor,
+            )
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, "final_solution.npz"),
+                class_averages_rhs=phase2_carry["class_averages"].rhs,
+                class_averages_lhs=phase2_carry["class_averages"].lhs,
+                assignments=phase2_carry["assignments"],
+                angles=phase2_carry["angles"],
+                shifts=phase2_carry["shifts"],
+                n_iters=n_iters,
+            )
 
-    hartigan_score = distance_to_perturbed + sign * perturbation_norm
-
-    return hartigan_score
-
-
-@eqx.filter_vmap(in_axes=(0, 0, 0, None, None, None, 0, None, None))
-@eqx.filter_vmap(in_axes=(None, None, 0, 0, 0, 0, None, None, None))
-def _compute_hartigan_score(
-    image: Complex[Array, "y_dim x_dim"],
-    ctf: Float[Array, "y_dim x_dim"],
-    angle: Float[Array, ""],
-    class_avg: Class2DAverage,
-    class_idx: Int[Array, ""],
-    cluster_population: Int[Array, ""],
-    assignment: Int[Array, ""],
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
-    mask_operator: FourierMask,
-):
-    return jax.lax.cond(
-        jnp.logical_and(class_idx == assignment, cluster_population <= 1),
-        lambda _: -jnp.inf,
-        lambda _: _compute_hartigan_score_single(
-            image,
-            ctf,
-            angle,
-            class_avg,
-            class_idx,
-            assignment,
-            frequency_grid,
-            mask_operator,
-        ),
-        operand=None,
-    )
-
-
-@eqx.filter_jit
-def _compute_assignments_bhartigan(
-    images: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    angles: Float[Array, "n_images n_classes"],
-    mra_class_avgs: Class2DAverage,
-    assignments: Int[Array, " n_images"],
-    n_classes: int,
-    frequency_grid: Float[Array, "y_dim x_dim 2"],
-    mask_operator: FourierMask,
-    n_images_in_parallel: int,
-):
-    cluster_population = jnp.bincount(assignments, length=n_classes)
-    scores = filter_bmap(
-        lambda x: _compute_hartigan_score(
-            x[0],
-            x[1],
-            x[2],
-            mra_class_avgs,
-            jnp.arange(n_classes),
-            cluster_population,
-            x[3],
-            frequency_grid,
-            mask_operator,
-        ),
-        xs=(images, ctfs, angles, assignments),
-        batch_size=n_images_in_parallel,
-    )
-    return jnp.argmin(scores, axis=1)
+        return Class2DSolution(
+            class_averages=class_averages,
+            assignments=phase2_carry["assignments"],
+            angles=phase2_carry["angles"],
+            shifts=phase2_carry["shifts"],
+            n_iters=jnp.asarray(n_iters),
+        )
 
 
 # ################# Clustering Algorithms ########################
 
 
+def linear_schedule(min_value, max_value, iteration, total_iterations):
+    t = np.clip(iteration / total_iterations, 0.0, 1.0)
+    return max_value + t * (min_value - max_value)
+
+
+# def _run_2dclass_hartigan_kmeans(
+#     key: PRNGKeyArray,
+#     relion_dataset: RelionParticleDataset,
+#     subset_indices,
+#     target_box_size: int | None,
+#     whitening_filter: Float[Array, "y_dim x_dim"] | None,
+#     toolbox: Class2DToolbox,
+#     subset_batch_size: int,
+#     *,
+#     max_iters: int,
+#     diagnostic_output_dir: str | None,
+# ) -> tuple[Class2DCarry, int]:
+#     # init_resolution = 60.0
+#     # final_resolution = 6.0
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=32,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     key_assign, key_init, key_temp = jr.split(key, 3)
+
+#     print("Initializing class averages...")
+#     carry, lp_filter = toolbox.initialize_classes(
+#         key=key_init,
+#         data=data,
+#     )
+
+#     if diagnostic_output_dir is not None:
+#         class_avgs_as_array = convert_class_averages_to_array(
+#             carry["class_averages"],
+#             mask=data["mask"],
+#             lp_filter=lp_filter,
+#         )
+#         plot_class_averages(
+#             class_avgs_as_array,
+#             carry["assignments"],
+#             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+#             padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#         )
+
+#     carry = toolbox.search_angles_and_shifts(data=data, carry=carry)
+
+#     carry = toolbox.assign(
+#         data=data,
+#         carry=carry,
+#         method="lloyd",
+#         key=key_temp,
+#         uncertainty=10.0,
+#     )
+
+#     n_iters = 0
+
+#     n_images = data["images_fft"].shape[0]
+#     ordered_indices = jnp.arange(n_images)
+
+#     print("Running MB-Hartigan iterations...")
+#     for i in tqdm(range(max_iters), desc="MB-Hartigan Iterations"):
+#         key_assign, subkey = jr.split(key_assign)
+#         perm_indices = jr.permutation(subkey, ordered_indices)
+
+#         if i == max_iters // 2:
+#             data = toolbox.extract_data(
+#                 relion_dataset=relion_dataset,
+#                 indices=subset_indices,
+#                 downsample_box_size=64,
+#                 whitening_filter=whitening_filter,
+#             )
+#         for start_idx in tqdm(
+#             range(0, n_images, subset_batch_size), desc="Batch:", leave=False
+#         ):
+#             batch_indices = perm_indices[start_idx : start_idx + subset_batch_size]
+
+#             carry = toolbox.average(
+#                 data=data,
+#                 carry=carry,
+#                 centers_rhs=True if toolbox.estimates_shifts else False,
+#             )
+
+#             carry = toolbox.assign(
+#                 data=data,
+#                 carry=carry,
+#                 method="mb-hartigan",
+#                 key=subkey,
+#                 uncertainty=0.0,
+#                 # mb_subset_size=subset_batch_size,
+#                 subset_indices=batch_indices,
+#             )
+#             carry = toolbox.search_angles_and_shifts(
+#                 data=data,
+#                 carry=carry,
+#                 removes_sample_influence=False,
+#             )
+
+#         if diagnostic_output_dir is not None:
+#             class_avgs_as_array = convert_class_averages_to_array(
+#                 carry["class_averages"], mask=data["mask"]
+#             )
+#             plot_class_averages(
+#                 class_avgs_as_array,
+#                 carry["assignments"],
+#                 os.path.join(diagnostic_output_dir, f"hartigan_it_{n_iters}.png"),
+#                 padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#             )
+#             # save all quantities
+#             jnp.savez(
+#                 os.path.join(
+#                     diagnostic_output_dir,
+#                     f"hartigan_it_{n_iters}_quantities.npz",
+#                 ),
+#                 class_averages_rhs=carry["class_averages"].rhs,
+#                 class_averages_lhs=carry["class_averages"].lhs,
+#                 assignments=carry["assignments"],
+#                 angles=carry["angles"],
+#                 shifts=carry["shifts"],
+#                 subset_indices=subset_indices,
+#             )
+#         n_iters += 1
+
+#         # if jnp.all(carry["assignments"] == old_assignments):
+#         #     break
+#         # if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
+#         #     break
+#         # old_old_assignments = old_assignments.copy()
+#         # old_assignments = carry["assignments"].copy()
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=target_box_size,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     carry = toolbox.average(
+#         data=data,
+#         carry=carry,
+#     )
+
+#     return carry, n_iters
+
+
 def _run_2dclass_hartigan_kmeans(
-    images: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    initial_class_avgs: Float[Array, "n_classes y_dim x_dim"],
-    lloyd_assigner: LloydClusterAssigner,
-    hart_assigner: HartiganClusterAssigner,
-    class2d_averaging: Class2DAveraging,
-    mask_operator: FourierMask,
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
-    max_iters=100,
+    key: PRNGKeyArray,
+    relion_dataset: RelionParticleDataset,
+    subset_indices,
+    target_box_size: int | None,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None,
+    toolbox: Class2DToolbox,
     *,
-    n_images_in_parallel=1,
-) -> tuple[Complex[Array, "n_classes y_dim x_dim"], Int[Array, " n_images"], int]:
-    n_classes = initial_class_avgs.shape[0]
-    # centroids = class2d_averaging.mask_operator(centroids)
+    max_iters: int,
+    diagnostic_output_dir: str | None,
+) -> tuple[Class2DCarry, int]:
+    # init_resolution = 60.0
+    # final_resolution = 6.0
 
-    print("Estimating angles for initial classes")
-    angles = filter_bmap(
-        lambda x: vmaped_angle_search_with_ctf(
-            x[0], x[1], initial_class_avgs, angle_grid_search
-        ),
-        xs=(images, ctfs),
-        batch_size=n_images_in_parallel,
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=subset_indices,
+        downsample_box_size=32,
+        # downsample_box_size=target_box_size,
+        whitening_filter=whitening_filter,
     )
 
-    print("Running Hartigan's algorithm for 2D classification...")
-    # preliminary Lloyd run
-    assignments = lloyd_assigner(
-        images,
-        ctfs,
-        angles,
-        initial_class_avgs,
-        n_images_in_parallel=n_images_in_parallel,
-    )
-    # class_avgs = class2d_averaging(
-    #     images,
-    #     ctfs,
-    #     angles,
-    #     assignments,
-    #     n_images_in_parallel=n_images_in_parallel,
-    # )
-    # angles = filter_bmap(
-    #     lambda x: vmaped_angle_search_with_ctf(
-    #         x[0], x[1], class_avgs.get(mask_operator), angle_grid_search
-    #     ),
-    #     xs=(images, ctfs),
-    #     batch_size=n_images_in_parallel,
-    # )
-    # assignments = lloyd_assigner(
-    #     images,
-    #     ctfs,
-    #     angles,
-    #     class_avgs.get(mask_operator),
-    #     n_images_in_parallel=n_images_in_parallel,
-    # )
+    key_assign, key_init, key_temp, key_subset = jr.split(key, 4)
 
-    old_assignments = assignments.copy()
-    old_old_assignments = assignments.copy()
+    print("Initializing class averages...")
+    carry, lp_filter = toolbox.initialize_classes(
+        key=key_init,
+        data=data,
+    )
+
+    if diagnostic_output_dir is not None:
+        class_avgs_as_array = convert_class_averages_to_array(
+            carry["class_averages"],
+            mask=data["mask"],
+            lp_filter=lp_filter,
+        )
+        plot_class_averages(
+            class_avgs_as_array,
+            carry["assignments"],
+            os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+            padding_factor=toolbox.dataset_preprocessor.padding_factor,
+        )
+
+    carry = toolbox.search_angles_and_shifts(data=data, carry=carry)
+
+    carry = toolbox.assign(
+        data=data,
+        carry=carry,
+        method="lloyd",
+        key=key_temp,
+        uncertainty=10.0,
+    )
+    carry = toolbox.average(
+        data=data,
+        carry=carry,
+        centers_rhs=True if toolbox.estimates_shifts else False,
+    )
+
     n_iters = 0
 
-    for i in tqdm(range(max_iters)):
-        n_iters += 1
-        class_avgs = class2d_averaging(
-            images,
-            ctfs,
-            angles,
-            assignments,
-            n_images_in_parallel=n_images_in_parallel,
+    # n_images = data["images_fft"].shape[0]
+    # ordered_indices = jnp.arange(n_images)
+    current_box_size = 32
+    total_particles = len(relion_dataset)
+    subset_size = len(subset_indices)
+
+    print("Running MB-Hartigan iterations...")
+    for i in tqdm(range(max_iters), desc="MB-Hartigan Iterations"):
+        key_assign, subkey = jr.split(key_assign)
+
+        if i == max_iters // 2:
+            current_box_size = 64
+
+            data = toolbox.extract_data(
+                relion_dataset=relion_dataset,
+                indices=subset_indices,
+                downsample_box_size=current_box_size,
+                whitening_filter=whitening_filter,
+            )
+
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
+            )
+
+        key_subset, subkey = jr.split(key_subset)
+        subset_indices = jr.choice(
+            subkey,
+            total_particles,
+            (subset_size,),
+            replace=False,
         )
 
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search_with_ctf(
-                x[0], x[1], class_avgs.get(mask_operator), angle_grid_search
-            ),
-            xs=(images, ctfs),
-            batch_size=n_images_in_parallel,
+        data = toolbox.extract_data(
+            relion_dataset=relion_dataset,
+            indices=subset_indices,
+            downsample_box_size=current_box_size,
+            # downsample_box_size=target_box_size,
+            whitening_filter=whitening_filter,
         )
 
-        # angles = filter_bmap(
-        #     lambda x: vmaped_angle_search_with_ctf_hart(
-        #         x[0],
-        #         x[1],
-        #         x[2],
-        #         x[3],
-        #         class_avgs,
-        #         jnp.arange(n_classes),
-        #         angle_grid_search,
-        #         mask_operator,
-        #     ),
-        #     xs=(images, ctfs, assignments, angles),
-        #     batch_size=n_images_in_parallel,
+        carry = toolbox.search_angles_and_shifts(
+            data=data,
+            carry=carry,
+        )
+
+        carry = toolbox.assign(
+            data=data,
+            carry=carry,
+            method="lloyd",
+            key=None,
+            uncertainty=0.0,
+        )
+
+        carry = toolbox.average(
+            data=data,
+            carry=carry,
+            centers_rhs=True if toolbox.estimates_shifts else False,
+        )
+
+        carry = toolbox.assign(
+            data=data,
+            carry=carry,
+            method="hartigan",
+            key=subkey,
+            uncertainty=0.0,
+        )
+
+        # Update centers
+        carry = toolbox.average(
+            data=data,
+            carry=carry,
+            centers_rhs=True if toolbox.estimates_shifts else False,
+        )
+
+        # # Re-align for next iteration
+        # carry = toolbox.search_angles_and_shifts(
+        #     data=data,
+        #     carry=carry,
+        #     #subset_indices=batch_indices,
+        #     removes_sample_influence=False,
         # )
 
-        assignments = hart_assigner(
-            images=images,
-            ctfs=ctfs,
-            angles=angles,
-            mra_class_avgs=class_avgs,
-            curr_assignments=assignments,
-            n_classes=n_classes,
-            n_images_in_parallel=n_images_in_parallel,
-        )
+        # # update centers again after re-alignment
+        # carry = toolbox.average(
+        #     data=data,
+        #     carry=carry,
+        #     centers_rhs=True if toolbox.estimates_shifts else False,
+        # )
 
-        if jnp.all(assignments == old_assignments):
-            break
-        if i > 1 and jnp.all(assignments == old_old_assignments):
-            break
-        old_old_assignments = old_assignments.copy()
-        old_assignments = assignments.copy()
-    return class_avgs.get(mask_operator), assignments, n_iters
+        if diagnostic_output_dir is not None:
+            class_avgs_as_array = convert_class_averages_to_array(
+                carry["class_averages"], mask=data["mask"]
+            )
+            plot_class_averages(
+                class_avgs_as_array,
+                carry["assignments"],
+                os.path.join(diagnostic_output_dir, f"hartigan_it_{n_iters}.png"),
+                padding_factor=toolbox.dataset_preprocessor.padding_factor,
+            )
+            # save all quantities
+            jnp.savez(
+                os.path.join(
+                    diagnostic_output_dir,
+                    f"hartigan_it_{n_iters}_quantities.npz",
+                ),
+                class_averages_rhs=carry["class_averages"].rhs,
+                class_averages_lhs=carry["class_averages"].lhs,
+                assignments=carry["assignments"],
+                angles=carry["angles"],
+                shifts=carry["shifts"],
+                subset_indices=subset_indices,
+            )
+        n_iters += 1
 
+        # if jnp.all(carry["assignments"] == old_assignments):
+        #     break
+        # if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
+        #     break
+        # old_old_assignments = old_assignments.copy()
+        # old_assignments = carry["assignments"].copy()
 
-### Probably move to another module
-def _compute_final_classes(
-    images: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    class_averages_as_array: Complex[Array, "n_classes y_dim x_dim"],
-    lloyd_assigner: LloydClusterAssigner,
-    class2d_averaging: Class2DAveraging,
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
-    *,
-    n_images_in_parallel: int = 1,
-):
-    # n_classes = class_averages_as_array.shape[0]
-    # angles = jnp.zeros((images.shape[0], n_classes))
-    angles = filter_bmap(
-        lambda x: vmaped_angle_search_with_ctf(
-            x[0], x[1], class_averages_as_array, angle_grid_search
-        ),
-        xs=(images, ctfs),
-        batch_size=n_images_in_parallel,
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=subset_indices,
+        downsample_box_size=target_box_size,
+        whitening_filter=whitening_filter,
     )
 
-    assignments = lloyd_assigner(
-        images,
-        ctfs,
-        angles,
-        class_averages_as_array,
-        n_images_in_parallel=n_images_in_parallel,
+    carry = toolbox.average(
+        data=data,
+        carry=carry,
     )
 
-    class_averages = class2d_averaging(
-        images,
-        ctfs,
-        angles,
-        assignments,
-        n_images_in_parallel=n_images_in_parallel,
-    ).get(lloyd_assigner.mask_operator)
-
-    return class_averages, assignments, angles
+    return carry, n_iters

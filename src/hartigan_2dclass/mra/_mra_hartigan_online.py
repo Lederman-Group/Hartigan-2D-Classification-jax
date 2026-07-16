@@ -329,7 +329,7 @@
 #     n_images_in_parallel,
 # ):
 #     # idx_to_update = jnp.array([old_assignment, new_assignment])
-#     assignments = carry.assignments.at[i].set(new_assignment)
+#     assignments = carry["assignments"].at[i].set(new_assignment)
 
 #     # lhs_centroids = carry.lhs_centroids.at[idx_to_update].set(
 #     #     pert_centroids_lhs[idx_to_update]
@@ -348,11 +348,11 @@
 #     #     batch_size=n_images_in_parallel,
 #     # )
 
-#     # angles = carry.angles.at[:, idx_to_update].set(upd_angles)
+#     # angles = carry["angles"].at[:, idx_to_update].set(upd_angles)
 
 #     lhs_centroids, rhs_centroids = kmeans_averaging(
 #         images,
-#         carry.angles,
+#         carry["angles"],
 #         assignments,
 #         n_images_in_parallel=n_images_in_parallel,
 #     )
@@ -367,7 +367,7 @@
 #         batch_size=n_images_in_parallel,
 #     )
 
-#     # angles = carry.angles
+#     # angles = carry["angles"]
 
 #     class_sizes = carry.class_sizes.at[old_assignment].add(-1)
 #     class_sizes = class_sizes.at[new_assignment].add(1)
@@ -396,12 +396,12 @@
 #         hartigan_scores, pert_centroids_lhs, pert_centroids_rhs = (
 #             _compute_online_hartigan_score(
 #                 images[i],
-#                 carry.angles[i],
+#                 carry["angles"][i],
 #                 carry.lhs_centroids,
 #                 carry.rhs_centroids,
 #                 jnp.arange(carry.lhs_centroids.shape[0]),
 #                 carry.class_sizes,
-#                 carry.assignments[i],
+#                 carry["assignments"][i],
 #                 coordinate_grid,
 #                 mask_operator,
 #             )
@@ -413,9 +413,9 @@
 
 #         # jax.debug.print("Cluster sizes: {sizes}", sizes=carry.class_sizes)
 #         new_assignment = jnp.nanargmin(hartigan_scores)
-#         old_assignment = carry.assignments[i]
+#         old_assignment = carry["assignments"][i]
 
-#         # assignments = carry.assignments.at[i].set(new_assignment)
+#         # assignments = carry["assignments"].at[i].set(new_assignment)
 
 #         # class_sizes = carry.class_sizes.at[old_assignment].add(-1)
 #         # class_sizes = class_sizes.at[new_assignment].add(1)
@@ -426,7 +426,7 @@
 #         #     _remove_point_from_lhs_center(
 #         #         lhs_centroids[old_assignment],
 #         #         images[i],
-#         #         carry.angles[i, old_assignment],
+#         #         carry["angles"][i, old_assignment],
 #         #         coordinate_grid,
 #         #     )
 #         # )
@@ -434,7 +434,7 @@
 #         #     _add_point_to_lhs_center(
 #         #         lhs_centroids[new_assignment],
 #         #         images[i],
-#         #         carry.angles[i, new_assignment],
+#         #         carry["angles"][i, new_assignment],
 #         #         coordinate_grid,
 #         #     )
 #         # )
@@ -445,7 +445,7 @@
 #         #     _remove_point_from_rhs_center(
 #         #         rhs_centroids[old_assignment],
 #         #         images[i],
-#         #         carry.angles[i, old_assignment],
+#         #         carry["angles"][i, old_assignment],
 #         #         coordinate_grid,
 #         #     )
 #         # )
@@ -453,7 +453,7 @@
 #         #     _add_point_to_rhs_center(
 #         #         rhs_centroids[new_assignment],
 #         #         images[i],
-#         #         carry.angles[i, new_assignment],
+#         #         carry["angles"][i, new_assignment],
 #         #         coordinate_grid,
 #         #     )
 #         # )
@@ -461,7 +461,7 @@
 #         # carry = _OnlineHartiganCarry(
 #         #     lhs_centroids=lhs_centroids,
 #         #     rhs_centroids=rhs_centroids,
-#         #     angles=carry.angles,
+#         #     angles=carry["angles"],
 #         #     assignments=assignments,
 #         #     old_assignments=carry.old_assignments,
 #         #     class_sizes=class_sizes,
@@ -490,8 +490,8 @@
 
 #         # lhs_centroids_alt, rhs_centroids_alt = kmeans_averaging(
 #         #     images,
-#         #     carry.angles,
-#         #     carry.assignments,
+#         #     carry["angles"],
+#         #     carry["assignments"],
 #         #     n_images_in_parallel=n_images_in_parallel,
 #         # )
 
@@ -507,7 +507,7 @@
 #         # )
 #         return carry
 
-#     old_assignments = carry.assignments.copy()
+#     old_assignments = carry["assignments"].copy()
 #     carry = jax.lax.fori_loop(
 #         0,
 #         images.shape[0],
@@ -603,11 +603,11 @@
 #         )
 #         print(carry.class_sizes)
 
-#         if jnp.all(carry.assignments == carry.old_assignments):
+#         if jnp.all(carry["assignments"] == carry.old_assignments):
 #             break
 
 #     centroids = mask_operator(_safe_divide(carry.rhs_centroids, carry.lhs_centroids))
-#     return centroids, carry.assignments, n_iters
+#     return centroids, carry["assignments"], n_iters
 
 
 # ### Probably move to another module

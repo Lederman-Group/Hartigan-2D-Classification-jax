@@ -1,225 +1,437 @@
-from typing import Literal
+import os
+import pathlib
+import shutil
 
 import cryojax.ndimage as cxim
+import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
-from cryojax.jax_util import filter_bmap
-from cryojax.simulator import BasicImageConfig
-from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
+import numpy as np
+from cryospax import RelionParticleDataset
+from jaxtyping import Array, Float, PRNGKeyArray
 from tqdm import tqdm
 
-from hartigan_2dclass.grid_search import (
-    FourierSpaceHierarchicalAngleSearch,
-)
-from hartigan_2dclass.operators import FourierMask
-
-from ._assignment import LloydClusterAssigner
-from ._averaging import Class2DAveraging
-from ._base_classes import Abstract2DClass
-from ._grid_search_utils import vmaped_angle_search_with_ctf
-from ._init_strategies import initialize_classes
+from ._base_classes import Class2DSolution
+from ._compute_final_classes import compute_final_classes
+from ._diagnostic_utils import plot_class_averages
+from ._toolbox import Class2DToolbox
+from ._utility_classes import Class2DCarry
+from ._utils import convert_class_averages_to_array
 
 
-class Lloyd2DClass(Abstract2DClass):
+class Lloyd2DClass(eqx.Module):
     max_iters: int
     batch_size_per_class: int
-    n_classes: int
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch
+    toolbox: Class2DToolbox
 
     def __init__(
         self,
         max_iters: int,
         batch_size_per_class: int,
-        n_classes: int,
-        angle_grid_search: FourierSpaceHierarchicalAngleSearch,
+        toolbox: Class2DToolbox,
     ):
         self.max_iters = max_iters
         self.batch_size_per_class = batch_size_per_class
-        self.n_classes = n_classes
-        self.angle_grid_search = angle_grid_search
+        self.toolbox = toolbox
 
     def fit(
         self,
         key: PRNGKeyArray,
-        images: Float[Array, "n_images y_dim x_dim"],
-        ctfs: Float[Array, "n_images y_dim x_dim"],
-        mask_operator: FourierMask,
-        image_config: BasicImageConfig,
-        init_method: Literal["kmeans++", "random centers", "random partition"],
+        relion_dataset: RelionParticleDataset,
+        downsample_box_size: int | None,
+        whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
         *,
-        n_images_in_parallel: int = 1,
-    ):
-        images = cxim.fftn(images, axes=(-2, -1))
-        key_data, key_init = jr.split(key)
-        frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+        diagnostic_output_dir: str | None = None,
+    ) -> Class2DSolution:
+        key, key_data = jr.split(key)
+        n_images = len(relion_dataset)
 
-        subset_size = self.n_classes * self.batch_size_per_class
-        if subset_size < images.shape[0]:
-            images_subset_idx = jr.choice(
-                key_data,
-                images.shape[0],
-                (subset_size,),
-                replace=False,
+        # Check if diagnostic output dir exists, if not create it
+        if diagnostic_output_dir is not None:
+            # delete if it exists
+            if pathlib.Path(diagnostic_output_dir).exists():
+                shutil.rmtree(diagnostic_output_dir)
+            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
+
+        subset_size = self.toolbox.n_classes * self.batch_size_per_class
+        if subset_size < n_images:
+            images_subset_idx = np.asarray(
+                jr.choice(
+                    key_data,
+                    n_images,
+                    (subset_size,),
+                    replace=False,
+                )
             )
-            images_subset = images[images_subset_idx]
-            ctfs_subset = ctfs[images_subset_idx]
         else:
-            images_subset = images
-            ctfs_subset = ctfs
+            images_subset_idx = np.arange(n_images)
 
-        lloyd_assigner = LloydClusterAssigner(
-            frequency_grid=frequency_grid,
-            mask_operator=mask_operator,
-        )
-        class2d_averaging = Class2DAveraging(
-            n_classes=self.n_classes,
-            frequency_grid=frequency_grid,
-        )
-
-        print("Initializing class averages...")
-        initial_class_avgs = initialize_classes(
-            init_method=init_method,
-            key=key_init,
-            images=images_subset,
-            ctfs=ctfs_subset,
-            n_classes=self.n_classes,
-            angle_grid_search=self.angle_grid_search,
-            mask_operator=mask_operator,
-            class2d_averaging=class2d_averaging,
-            lloyd_assigner=lloyd_assigner,
-            image_config=image_config,
-            n_images_in_parallel=n_images_in_parallel,
-        )
-
-        print("Estimating angles for initial classes")
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search_with_ctf(
-                x[0], x[1], initial_class_avgs, self.angle_grid_search
-            ),
-            xs=(images_subset, ctfs_subset),
-            batch_size=n_images_in_parallel,
-        )
-        # n_classes = initial_class_avgs.shape[0]
-        # angles = jnp.zeros((images_subset.shape[0], n_classes))
+        # if whitening_filter is None:
+        #     whitening_filter = self.toolbox.compute_whitening_filter(
+        #         relion_dataset=relion_dataset,
+        #         downsample_box_size=downsample_box_size,
+        #         n_images_in_parallel=2000,
+        #     )
 
         print("Running Lloyd's algorithm for 2D classification...")
-        class_averages, _, n_iters = _run_2dclass_lloyd_kmeans(
-            images_subset,
-            ctfs_subset,
-            angles,
-            initial_class_avgs,
-            lloyd_assigner,
-            class2d_averaging,
-            angle_grid_search=self.angle_grid_search,
+        phase1_carry, n_iters = _run_2dclass_lloyd_kmeans(
+            key=key,
+            relion_dataset=relion_dataset,
+            subset_indices=images_subset_idx,
+            target_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
+            toolbox=self.toolbox,
             max_iters=self.max_iters,
-            n_images_in_parallel=n_images_in_parallel,
+            diagnostic_output_dir=diagnostic_output_dir,
         )
+
+        # data = self.toolbox.extract_data(
+        #     relion_dataset=relion_dataset,
+        #     indices=images_subset_idx,
+        #     downsample_box_size=downsample_box_size,
+        #     whitening_filter=whitening_filter,
+        # )
+        # phase1_carry = self.toolbox.average(
+        #     data=data,
+        #     carry=phase1_carry,
+        # )
 
         print("Computing final class averages and assignments...")
-        class_averages, assignments, angles = _compute_final_classes(
-            images,
-            ctfs,
-            class_averages,
-            lloyd_assigner,
-            class2d_averaging,
-            angle_grid_search=self.angle_grid_search,
-            n_images_in_parallel=n_images_in_parallel,
+        phase2_carry = compute_final_classes(
+            relion_dataset=relion_dataset,
+            carry=phase1_carry,
+            toolbox=self.toolbox,
+            downsample_box_size=downsample_box_size,
+            whitening_filter=whitening_filter,
         )
 
-        class_averages = cxim.ifftn(class_averages, axes=(-2, -1)).real
+        class_averages_fft = convert_class_averages_to_array(
+            phase2_carry["class_averages"],
+            # mask=class2d_data["mask"],
+        )
 
-        return class_averages, assignments, n_iters, angles
+        class_averages = cxim.ifftn(class_averages_fft, axes=(-2, -1)).real
+
+        if diagnostic_output_dir is not None:
+            plot_class_averages(
+                class_averages,
+                phase2_carry["assignments"],
+                os.path.join(diagnostic_output_dir, "final_class_averages.png"),
+                is_fft=False,
+                padding_factor=self.toolbox.dataset_preprocessor.padding_factor,
+            )
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, "final_solution.npz"),
+                class_averages_rhs=phase2_carry["class_averages"].rhs,
+                class_averages_lhs=phase2_carry["class_averages"].lhs,
+                assignments=phase2_carry["assignments"],
+                angles=phase2_carry["angles"],
+                shifts=phase2_carry["shifts"],
+                n_iters=n_iters,
+            )
+
+        return Class2DSolution(
+            class_averages=class_averages,
+            assignments=phase2_carry["assignments"],
+            angles=phase2_carry["angles"],
+            shifts=phase2_carry["shifts"],
+            n_iters=jnp.asarray(n_iters),
+        )
+
+
+def linear_schedule(min_value, max_value, iteration, total_iterations):
+    t = np.clip(iteration / total_iterations, 0.0, 1.0)
+    return max_value + t * (min_value - max_value)
 
 
 def _run_2dclass_lloyd_kmeans(
-    images: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    angles: Float[Array, "n_images n_classes"],
-    initial_class_avgs: Complex[Array, "n_classes y_dim x_dim"],
-    lloyd_assigner: LloydClusterAssigner,
-    class2d_averaging: Class2DAveraging,
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
+    key: PRNGKeyArray,
+    relion_dataset: RelionParticleDataset,
+    subset_indices,
+    target_box_size: int | None,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None,
+    toolbox: Class2DToolbox,
+    *,
     max_iters: int,
-    n_images_in_parallel: int,
-) -> tuple[Float[Array, "n_classes y_dim x_dim"], Int[Array, " n_images"], int]:
-    class_avgs_as_array = initial_class_avgs.copy()
-    # class_avgs = lloyd_assigner.mask_operator(class_avgs)
+    diagnostic_output_dir: str | None,
+) -> tuple[Class2DCarry, int]:
+    init_resolution = 60.0
+    # final_resolution = 6.0
 
-    assignments = lloyd_assigner(
-        images,
-        ctfs,
-        angles,
-        class_avgs_as_array,
-        n_images_in_parallel=n_images_in_parallel,
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=subset_indices,
+        downsample_box_size=32,
+        whitening_filter=whitening_filter,
     )
-    old_assignments = assignments.copy()
-    n_iters = 0
 
-    for _ in tqdm(range(max_iters)):
-        n_iters += 1
-        class_avgs_as_array = class2d_averaging(
-            images,
-            ctfs,
-            angles,
-            assignments,
-            n_images_in_parallel=n_images_in_parallel,
-        ).get(lloyd_assigner.mask_operator)
+    key_init, key_temp, key_subset = jr.split(key, 3)
+    print("Initializing class averages...")
+    carry, lp_filter = toolbox.initialize_classes(
+        key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
+    )
 
-        angles = filter_bmap(
-            lambda x: vmaped_angle_search_with_ctf(
-                x[0], x[1], class_avgs_as_array, angle_grid_search
-            ),
-            xs=(images, ctfs),
-            batch_size=n_images_in_parallel,
+    if diagnostic_output_dir is not None:
+        class_avgs_as_array = convert_class_averages_to_array(
+            carry["class_averages"],
+            mask=data["mask"],
+            lp_filter=lp_filter,
         )
-
-        assignments = lloyd_assigner(
-            images,
-            ctfs,
-            angles,
+        plot_class_averages(
             class_avgs_as_array,
-            n_images_in_parallel=n_images_in_parallel,
+            carry["assignments"],
+            os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+            padding_factor=toolbox.dataset_preprocessor.padding_factor,
         )
 
-        if jnp.all(assignments == old_assignments):
+    print("Estimating angles for initial classes")
+    carry = toolbox.search_angles_and_shifts(data=data, carry=carry)
+    print("...done")
+
+    carry = toolbox.assign(
+        data=data,
+        carry=carry,
+        method="lloyd",
+        key=key_temp,
+        uncertainty=10.0,
+    )
+    carry = toolbox.average(
+        data=data,
+        carry=carry,
+        centers_rhs=True if toolbox.estimates_shifts else False,
+    )
+
+    old_assignments = carry["assignments"].copy()
+    n_iters = 0
+    current_box_size = 32
+    total_particles = len(relion_dataset)
+    subset_size = len(subset_indices)
+
+    # all_data = toolbox.extract_data(
+    #     relion_dataset=relion_dataset,
+    #     indices=np.arange(total_particles),
+    #     downsample_box_size=current_box_size,
+    #     whitening_filter=whitening_filter,
+    # )
+
+    print("Running iterations...")
+    for i in tqdm(range(max_iters)):
+        n_iters += 1
+
+        key_subset, subkey = jr.split(key_subset)
+        subset_indices = jr.choice(
+            subkey,
+            total_particles,
+            (subset_size,),
+            replace=False,
+        )
+
+        data = toolbox.extract_data(
+            relion_dataset=relion_dataset,
+            indices=subset_indices,
+            downsample_box_size=current_box_size,
+            whitening_filter=whitening_filter,
+        )
+
+        carry = toolbox.search_angles_and_shifts(
+            data=data,
+            carry=carry,
+        )
+        # print(carry["shifts"])
+        carry = toolbox.assign(
+            data=data,
+            carry=carry,
+            method="lloyd",
+            key=None,
+            uncertainty=0.0,
+        )
+
+        if i == max_iters // 2:
+            current_box_size = 64
+
+            data = toolbox.extract_data(
+                relion_dataset=relion_dataset,
+                indices=subset_indices,
+                downsample_box_size=current_box_size,
+                whitening_filter=whitening_filter,
+            )
+
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
+            )
+
+        else:
+            carry = toolbox.average(
+                data=data,
+                carry=carry,
+                centers_rhs=True if toolbox.estimates_shifts else False,
+            )
+
+        if diagnostic_output_dir is not None:
+            class_avgs_as_array = convert_class_averages_to_array(
+                carry["class_averages"], mask=data["mask"]
+            )
+            plot_class_averages(
+                class_avgs_as_array,
+                carry["assignments"],
+                os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
+                padding_factor=toolbox.dataset_preprocessor.padding_factor,
+            )
+            # save all quantities
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, f"it_{i}_quantities.npz"),
+                class_averages_lhs=carry["class_averages"].lhs,
+                class_averages_rhs=carry["class_averages"].rhs,
+                assignments=carry["assignments"],
+                angles=carry["angles"],
+                shifts=carry["shifts"],
+                subset_indices=subset_indices,
+            )
+
+        if jnp.all(carry["assignments"] == old_assignments):
             break
-        old_assignments = assignments.copy()
-    return class_avgs_as_array, assignments, n_iters
+        old_assignments = carry["assignments"].copy()
+    print("...done")
 
-
-def _compute_final_classes(
-    images: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    class_averages_as_array: Complex[Array, "n_classes y_dim x_dim"],
-    lloyd_assigner: LloydClusterAssigner,
-    class2d_averaging: Class2DAveraging,
-    angle_grid_search: FourierSpaceHierarchicalAngleSearch,
-    n_images_in_parallel: int,
-):
-    angles = filter_bmap(
-        lambda x: vmaped_angle_search_with_ctf(
-            x[0], x[1], class_averages_as_array, angle_grid_search
-        ),
-        xs=(images, ctfs),
-        batch_size=n_images_in_parallel,
-    )
-    # n_classes = class_averages_as_array.shape[0]
-    # angles = jnp.zeros((images.shape[0], n_classes))
-
-    assignments = lloyd_assigner(
-        images,
-        ctfs,
-        angles,
-        class_averages_as_array,
-        n_images_in_parallel=n_images_in_parallel,
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=subset_indices,
+        downsample_box_size=target_box_size,
+        whitening_filter=whitening_filter,
     )
 
-    class_averages = class2d_averaging(
-        images,
-        ctfs,
-        angles,
-        assignments,
-        n_images_in_parallel=n_images_in_parallel,
-    ).get(lloyd_assigner.mask_operator)
+    carry = toolbox.average(
+        data=data,
+        carry=carry,
+    )
 
-    return class_averages, assignments, angles
+    return carry, n_iters
+
+
+# def _run_2dclass_lloyd_kmeans(
+#     key: PRNGKeyArray,
+#     relion_dataset: RelionParticleDataset,
+#     subset_indices,
+#     target_box_size: int | None,
+#     whitening_filter: Float[Array, "y_dim x_dim"] | None,
+#     toolbox: Class2DToolbox,
+#     *,
+#     max_iters: int,
+#     diagnostic_output_dir: str | None,
+# ) -> tuple[Class2DCarry, int]:
+#     init_resolution = 60.0
+#     # final_resolution = 6.0
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=32,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     key_init, key_temp = jr.split(key)
+#     print("Initializing class averages...")
+#     carry, lp_filter = toolbox.initialize_classes(
+#         key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
+#     )
+
+#     if diagnostic_output_dir is not None:
+#         class_avgs_as_array = convert_class_averages_to_array(
+#             carry["class_averages"],
+#             mask=data["mask"],
+#             lp_filter=lp_filter,
+#         )
+#         plot_class_averages(
+#             class_avgs_as_array,
+#             carry["assignments"],
+#             os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+#             padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#         )
+
+#     print("Estimating angles for initial classes")
+#     carry = toolbox.search_angles_and_shifts(data=data, carry=carry)
+#     print("...done")
+
+#     carry = toolbox.assign(
+#         data=data,
+#         carry=carry,
+#         method="lloyd",
+#         key=key_temp,
+#         uncertainty=10.0,
+#     )
+
+#     old_assignments = carry["assignments"].copy()
+#     n_iters = 0
+
+#     print("Running iterations...")
+#     for i in tqdm(range(max_iters)):
+#         n_iters += 1
+
+#         if i == max_iters // 2:
+#             data = toolbox.extract_data(
+#                 relion_dataset=relion_dataset,
+#                 indices=subset_indices,
+#                 downsample_box_size=64,
+#                 whitening_filter=whitening_filter,
+#             )
+
+#         carry = toolbox.average(
+#             data=data,
+#             carry=carry,
+#             centers_rhs=True if toolbox.estimates_shifts else False,
+#         )
+
+#         carry = toolbox.search_angles_and_shifts(
+#             data=data,
+#             carry=carry,
+#         )
+#         # print(carry["shifts"])
+#         carry = toolbox.assign(
+#             data=data,
+#             carry=carry,
+#             method="lloyd",
+#             key=None,
+#             uncertainty=0.0,
+#         )
+
+#         if diagnostic_output_dir is not None:
+#             class_avgs_as_array = convert_class_averages_to_array(
+#                 carry["class_averages"], mask=data["mask"]
+#             )
+#             plot_class_averages(
+#                 class_avgs_as_array,
+#                 carry["assignments"],
+#                 os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
+#                 padding_factor=toolbox.dataset_preprocessor.padding_factor,
+#             )
+#             # save all quantities
+#             jnp.savez(
+#                 os.path.join(diagnostic_output_dir, f"it_{i}_quantities.npz"),
+#                 class_averages_lhs=carry["class_averages"].lhs,
+#                 class_averages_rhs=carry["class_averages"].rhs,
+#                 assignments=carry["assignments"],
+#                 angles=carry["angles"],
+#                 shifts=carry["shifts"],
+#                 subset_indices=subset_indices,
+#             )
+
+#         if jnp.all(carry["assignments"] == old_assignments):
+#             break
+#         old_assignments = carry["assignments"].copy()
+#     print("...done")
+
+#     data = toolbox.extract_data(
+#         relion_dataset=relion_dataset,
+#         indices=subset_indices,
+#         downsample_box_size=target_box_size,
+#         whitening_filter=whitening_filter,
+#     )
+
+#     carry = toolbox.average(
+#         data=data,
+#         carry=carry,
+#     )
+
+#     return carry, n_iters

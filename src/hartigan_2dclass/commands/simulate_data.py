@@ -55,11 +55,11 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
     )
 
     # Pose
-    offset_x_in_angstroms: Union[float, List[float]] = Field(
-        0.0, description="Offset in x direction in Angstroms."
+    offset_x_box_fraction: Union[float, List[float]] = Field(
+        [-0.2, 0.2], description="Offset in x direction as a fraction of the box size."
     )
-    offset_y_in_angstroms: Union[float, List[float]] = Field(
-        0.0, description="Offset in y direction in Angstroms."
+    offset_y_box_fraction: Union[float, List[float]] = Field(
+        [-0.2, 0.2], description="Offset in y direction as a fraction of the box size."
     )
     removes_in_plane_rotation: bool = Field(
         False,
@@ -76,13 +76,13 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
 
     # Transfer Theory
     defocus_in_angstroms: Union[PositiveFloat, List[PositiveFloat]] = Field(
-        0.0, description="Defocus in Angstroms."
+        [6725, 29000], description="Defocus in Angstroms."
     )
     astigmatism_in_angstroms: Union[float, List[float]] = Field(
-        0.0, description="Astigmatism in Angstroms."
+        [0.0, 1645], description="Astigmatism in Angstroms."
     )
     astigmatism_angle_in_degrees: Union[float, List[float]] = Field(
-        0.0, description="Astigmatism angle in degrees."
+        [-90.0, 90.0], description="Astigmatism angle in degrees."
     )
     phase_shift: Union[float, List[float]] = Field(
         0.0, description="Phase shift in radians."
@@ -132,16 +132,16 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
     )
     overwrite: bool = Field(False, description="Overwrite existing files if True.")
 
-    @field_serializer("offset_x_in_angstroms")
-    def serialize_offset_x_in_angstroms(self, v):
+    @field_serializer("offset_x_box_fraction")
+    def serialize_offset_x_box_fraction(self, v):
         if isinstance(v, float):
             v = jnp.array([v, v])
         else:
             v = jnp.array(v)
         return v
 
-    @field_serializer("offset_y_in_angstroms")
-    def serialize_offset_y_in_angstroms(self, v):
+    @field_serializer("offset_y_box_fraction")
+    def serialize_offset_y_box_fraction(self, v):
         if isinstance(v, float):
             v = jnp.array([v, v])
         else:

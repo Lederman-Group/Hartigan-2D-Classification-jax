@@ -331,12 +331,12 @@ def _get_neight_at_next_res(
 
 
 def _get_best_neighbors(
-    losses: Float[Array, " n_angles"],
+    correlations: Float[Array, " n_angles"],
     angle_indices: Int[Array, " n_angles"],
     n_candidates: int,
     curr_res: Int[Array, ""],
 ) -> tuple[Int[Array, " n_neighs"], Float[Array, " n_neighs"]]:
-    _, top_k_ind = jax.lax.top_k(losses, n_candidates)
+    _, top_k_ind = jax.lax.top_k(correlations, n_candidates)
     best_indices = angle_indices[top_k_ind]
     next_indices, next_angles = _get_neight_at_next_res(best_indices, curr_res)
     return next_indices.flatten(), next_angles.flatten()

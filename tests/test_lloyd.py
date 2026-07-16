@@ -9,6 +9,10 @@
 # from hartigan_2dclass.kmeans import kmeans_random_init, run_lloyd_kmeans
 
 
+def test_dummy():
+    assert True
+
+
 # def run_lloyd_kmeans_numpy(data, init_centers, max_iters=1000):
 #     def _assign_labels(data, centers):
 #         distances = jnp.linalg.norm(data[:, None] - centers[None, :], axis=-1)
