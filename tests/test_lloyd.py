@@ -9,7 +9,7 @@
 # from hartigan_2dclass.kmeans import kmeans_random_init, run_lloyd_kmeans
 
 
-def dummy_test():
+def test_dummy():
     assert True
 
 
