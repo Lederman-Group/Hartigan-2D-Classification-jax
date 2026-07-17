@@ -94,6 +94,7 @@ class Class2DAveraging(eqx.Module):
             angles=carry["angles"],
             shifts=shifts,
             assignments=carry["assignments"],
+            class_populations=carry["class_populations"],
         )
 
 

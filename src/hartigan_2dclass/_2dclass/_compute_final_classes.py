@@ -4,9 +4,9 @@ from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float
 from tqdm import tqdm
 
-from ._averaging import Class2DAverage
-from ._toolbox import Class2DToolbox
-from ._utility_classes import Class2DCarry
+from hartigan_2dclass.core import Class2DAverage, Class2DCarry
+
+from .._2dclass_util import Class2DToolbox
 
 
 ############### Computing class averages with all images ################################
@@ -20,8 +20,8 @@ def compute_final_classes(
     n_images = len(relion_dataset)
     n_classes = toolbox.n_classes
 
-    angles = np.zeros((n_images, n_classes))
-    shifts = np.zeros((n_images, n_classes, 2))
+    angles = np.zeros((n_images,))
+    shifts = np.zeros((n_images, 2))
     assignments = np.zeros((n_images,), dtype=np.int32)
     batch_size = 5000
 
@@ -50,10 +50,7 @@ def compute_final_classes(
                 lhs=carry["class_averages"].lhs,
                 rhs=carry["class_averages"].rhs,
             ),
-        )
-        carry_batch = toolbox.search_angles_and_shifts(
-            data=data,
-            carry=carry_batch,
+            class_populations=carry["class_populations"],
         )
         carry_batch = toolbox.assign(
             data=data,
@@ -82,4 +79,5 @@ def compute_final_classes(
         angles=jnp.asarray(angles),
         shifts=jnp.asarray(shifts),
         assignments=jnp.asarray(assignments),
+        class_populations=jnp.bincount(assignments, minlength=n_classes),
     )

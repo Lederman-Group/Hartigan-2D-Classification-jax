@@ -2,7 +2,6 @@ import equinox as eqx
 from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 
-from hartigan_2dclass.grid_search import FourierSpaceHierarchicaSE3CorrSearch
 from hartigan_2dclass.operators import FourierMask
 
 
@@ -11,8 +10,8 @@ class Class2DSolution(eqx.Module):
 
     class_averages: Float[Array, "n_classes y_dim x_dim"]
     assignments: Int[Array, " n_images"]
-    angles: Float[Array, "n_images n_classes"]
-    shifts: Float[Array, "n_images n_classes 2"]
+    angles: Float[Array, " n_images"]
+    shifts: Float[Array, "n_images 2"]
     n_iters: Int[Array, ""]
 
 
@@ -20,7 +19,6 @@ class Abstract2DClass(eqx.Module):
     max_iters: eqx.AbstractVar[int]
     batch_size_per_class: eqx.AbstractVar[int]
     n_classes: eqx.AbstractVar[int]
-    se3_grid_search: FourierSpaceHierarchicaSE3CorrSearch
 
     def fit(
         self,
