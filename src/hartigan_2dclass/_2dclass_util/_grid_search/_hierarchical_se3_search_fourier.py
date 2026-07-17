@@ -27,7 +27,7 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
     The whole coarse-to-fine loop lives here: `search` scores the base grid,
     keeps the `n_candidates` best angles, refines them to the next resolution
     (`step`), and repeats for `n_rounds`. Subclasses only implement
-    `compute_correlations` — the hook that scores a batch of candidate angles
+    `compute_losses` — the hook that scores a batch of candidate angles
     against an image. This mirrors the template-method pattern: the base class
     owns the orchestration, the subclass fills in the one varying step.
     """
@@ -40,7 +40,7 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
     shift_search_range_in_A: eqx.AbstractVar[Float[Array, ""]]
 
     @abc.abstractmethod
-    def compute_correlations(
+    def compute_losses(
         self,
         angles: Float[Array, " n_angles"],
         image_fft: Complex[Array, "y_dim x_dim"],
@@ -52,10 +52,10 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
         shift_search_area: Float[Array, ""],
         n_angles_in_parallel: int = 1,
     ) -> tuple[Float[Array, " n_angles 2"], Float[Array, " n_angles"]]:
-        """Score each candidate angle, returning `(shifts, correlations)`.
+        """Score each candidate angle, returning `(shifts, losses)`.
 
         `shifts[i]` is the optimal translation found for `angles[i]` (zeros when
-        the subclass does not estimate shifts) and `correlations[i]` its score.
+        the subclass does not estimate shifts) and `losses[i]` its score.
         """
         raise NotImplementedError
 
@@ -82,8 +82,7 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
         mask: FourierMask,
         *,
         n_angles_in_parallel: int = 1,
-        n_shifts_in_parallel: int = 1,
-    ) -> tuple[Float[Array, ""], Float[Array, " 2"]]:
+    ) -> tuple[Float[Array, ""], Float[Array, ""], Float[Array, " 2"]]:
         coordinate_grid = image_config.get_coordinate_grid(physical=True)
         shift_search_area = cxim.Rectangular2DCosineMask(
             coordinate_grid,
@@ -92,7 +91,7 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
             rolloff_width=0.1,
         ).get()
 
-        _, correlations = self.compute_correlations(
+        _, losses = self.compute_losses(
             self.base_angles,
             image_fft,
             ctf,
@@ -105,7 +104,7 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
         )
 
         next_ind, next_angles = _get_best_neighbors(
-            correlations,
+            losses,
             self.base_indices,
             n_candidates=self.n_candidates,
             curr_res=self.base_res,
@@ -113,7 +112,7 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
         curr_res = self.base_res + 1
 
         for _ in range(self.n_rounds):
-            _, correlations = self.compute_correlations(
+            _, losses = self.compute_losses(
                 next_angles,
                 image_fft,
                 ctf,
@@ -124,10 +123,10 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
                 shift_search_area,
                 n_angles_in_parallel,
             )
-            next_ind, next_angles = self.step(correlations, next_ind, curr_res)
+            next_ind, next_angles = self.step(losses, next_ind, curr_res)
             curr_res += 1
 
-        shifts, correlations = self.compute_correlations(
+        shifts, losses = self.compute_losses(
             next_angles,
             image_fft,
             ctf,
@@ -138,9 +137,8 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
             shift_search_area,
             n_angles_in_parallel,
         )
-        best_angle = next_angles[correlations.argmax()]
-        best_shift = shifts[correlations.argmax()]
-        return best_angle, best_shift
+        best_idx = losses.argmin()
+        return losses[best_idx], next_angles[best_idx], shifts[best_idx]
 
 
 class LloydHierarchicalSE3Search(AbstractHierarchicalSE3Search, strict=True):
@@ -172,7 +170,7 @@ class LloydHierarchicalSE3Search(AbstractHierarchicalSE3Search, strict=True):
         self.shift_search_range_in_A = jnp.asarray(shift_search_range_in_A)
 
     @override
-    def compute_correlations(
+    def compute_losses(
         self,
         angles: Float[Array, " n_angles"],
         image_fft: Complex[Array, "y_dim x_dim"],
@@ -226,7 +224,7 @@ class HartiganHierarchicalSE3Search(AbstractHierarchicalSE3Search, strict=True):
         self.base_indices = jnp.arange(len(self.base_angles))
 
     @override
-    def compute_correlations(
+    def compute_losses(
         self,
         angles: Float[Array, " n_angles"],
         image_fft: Complex[Array, "y_dim x_dim"],
@@ -269,7 +267,7 @@ def _compute_hartigan_loss_marg_over_angles_and_shifts(
         physical=False, full=True, padding=False
     )
     rotation_op_complex = RotateFFT(
-        angle, frequency_grid, class_average.dtype, **rotation_options
+        angle, frequency_grid, class_average.rhs.dtype, **rotation_options
     )
     rotation_op_real = RotateFFT(angle, frequency_grid, ctf.dtype, **rotation_options)
 
@@ -319,7 +317,7 @@ def _compute_lloyd_loss_marg_over_angles_and_shifts(
         physical=False, full=True, padding=False
     )
     rotation_op = RotateFFT(
-        angle, frequency_grid, class_average.dtype, **rotation_options
+        angle, frequency_grid, class_average.rhs.dtype, **rotation_options
     )
     class_average_as_array = convert_class_averages_to_array(class_average)
 

@@ -32,9 +32,10 @@ class Class2DAverage(eqx.Module):
 
 class Class2DCarry(TypedDict):
     assignments: Int[Array, " n_images"]
-    angles: Float[Array, "n_images n_classes"]
-    shifts: Float[Array, "n_images n_classes 2"]
+    angles: Float[Array, " n_images"]
+    shifts: Float[Array, "n_images 2"]
     class_averages: Class2DAverage
+    class_populations: Int[Array, " n_classes"]
 
 
 class Class2DData(TypedDict):
