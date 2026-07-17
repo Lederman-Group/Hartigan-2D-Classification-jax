@@ -11,7 +11,7 @@ from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
-from .._grid_search import AbstractHierarchicalSE3Search, HartiganHierarchicalSE3Search
+from .._grid_search import HartiganHierarchicalSE3Search
 from .base_assignment import BaseClassAssignment
 
 
@@ -19,13 +19,13 @@ class HartiganClassAssignment(BaseClassAssignment):
     """Class for assigning clusters in K-means clustering using Hartigan's algorithm."""
 
     n_classes: int
+    grid_search: HartiganHierarchicalSE3Search
 
     @override
     def __call__(
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        grid_search: AbstractHierarchicalSE3Search,
         rotation_options: dict[str, Any],
         *,
         key: PRNGKeyArray | None = None,
@@ -34,16 +34,11 @@ class HartiganClassAssignment(BaseClassAssignment):
         n_classes_in_parallel: int = 1,
         n_angles_in_parallel: int = 1,
     ) -> Class2DCarry:
-        assert isinstance(grid_search, HartiganHierarchicalSE3Search), (
-            "HartiganClassAssignment requires a HartiganHierarchicalSE3Search"
-            " instance for grid_search, "
-            f"but got {type(grid_search).__name__} instead."
-        )
         return _compute_online_hartigan_assignments(
             class2d_data=data,
             class2d_carry=carry,
             n_classes=self.n_classes,
-            grid_search=grid_search,
+            grid_search=self.grid_search,
             rotation_options=rotation_options,
             n_classes_in_parallel=n_classes_in_parallel,
             n_angles_in_parallel=n_angles_in_parallel,
@@ -51,8 +46,6 @@ class HartiganClassAssignment(BaseClassAssignment):
 
 
 #### Assignment utils ####
-
-
 def _remove_sample_from_class_average(
     class_average: Class2DAverage,
     image_fft: Complex[Array, "y_dim x_dim"],

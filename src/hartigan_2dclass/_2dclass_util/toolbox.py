@@ -7,16 +7,16 @@ from cryojax.jax_util import NDArrayLike
 from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from hartigan_2dclass.grid_search import (
-    FourierSpaceHierarchicaSE3CorrSearch,
-    FourierSpaceHierarchicaSE3NoShiftSearch,
-)
+from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import LowpassFilter
 
 from ._assignments import HartiganClassAssignment, LloydClassAssignment
-from ._averaging import Class2DAverage, Class2DAveraging
-from ._preprocessing import DatasetPreprocessor
-from ._utility_classes import Class2DCarry, Class2DData
+from ._averaging_tool import Class2DAveraging
+from ._data_preprocessing import DatasetPreprocessor
+from ._grid_search import (
+    HartiganHierarchicalSE3Search,
+    LloydHierarchicalSE3Search,
+)
 
 
 DEFAULT_MASK_OPTIONS = dict(radius_fraction=0.5, rolloff_width=1.0)
@@ -47,42 +47,6 @@ ROTATION_OPTIONS = dict(
     cval=0.0,
 )
 
-DATA_VMAP_AXES = dict(
-    images_fft=0,
-    ctfs=0,
-    image_config=None,
-    mask=None,
-)
-
-CARRY_DATA_VMAP_AXES = dict(
-    angles=0,
-    shifts=0,
-    class_averages=None,
-    assignments=0,
-)
-
-CARRY_CLASS_VMAP_AXES = dict(
-    angles=0,
-    shifts=0,
-    class_averages=0,
-    assignments=None,
-)
-
-
-def where_vmap_carry_class(carry: Class2DCarry):
-    return (carry["angles"], carry["shifts"], carry["class_averages"])
-
-
-def where_vmap_carry_data(carry: Class2DCarry):
-    return (carry["assignments"], carry["angles"], carry["shifts"])
-
-
-def where_vmap_data(data: Class2DData):
-    return (
-        data["images_fft"],
-        data["ctfs"],
-    )
-
 
 class _AssignmentTool(TypedDict):
     lloyd: LloydClassAssignment
@@ -104,10 +68,6 @@ class RotationSettings(TypedDict):
 
 class Class2DToolbox(eqx.Module):
     n_classes: int
-    estimates_shifts: bool
-    se3_grid_search: (
-        FourierSpaceHierarchicaSE3CorrSearch | FourierSpaceHierarchicaSE3NoShiftSearch
-    )
     assignment_tool: _AssignmentTool
     averaging_tool: Class2DAveraging
     # mask_settings: MaskSettings
@@ -118,14 +78,12 @@ class Class2DToolbox(eqx.Module):
     def __init__(
         self,
         n_classes: int,
-        estimates_shifts: bool = True,
         mask_options: dict | None = None,
         se3_grid_search_options: dict | None = None,
         compute_options: dict | None = None,
         rotation_options: dict | None = None,
         preprocessing_options: dict | None = None,
     ):
-        self.estimates_shifts = estimates_shifts
         mask_options = _dict_to_options(mask_options, DEFAULT_MASK_OPTIONS)
         se3_grid_search_options = _dict_to_options(
             se3_grid_search_options, DEFAULT_SE3_GRID_SEARCH_OPTIONS
@@ -134,20 +92,18 @@ class Class2DToolbox(eqx.Module):
         rotation_options = _dict_to_options(rotation_options, ROTATION_OPTIONS)
         self.n_classes = n_classes
         # tools
+
+        lloyd_grid_search = LloydHierarchicalSE3Search(**se3_grid_search_options)
+        hartigan_grid_search = HartiganHierarchicalSE3Search(**se3_grid_search_options)
         self.assignment_tool = _AssignmentTool(
-            lloyd=LloydClassAssignment(n_classes=n_classes),
-            hartigan=HartiganClassAssignment(n_classes=n_classes),
+            lloyd=LloydClassAssignment(
+                n_classes=n_classes, grid_search=lloyd_grid_search
+            ),
+            hartigan=HartiganClassAssignment(
+                n_classes=n_classes, grid_search=hartigan_grid_search
+            ),
         )
         self.averaging_tool = Class2DAveraging(n_classes=n_classes)
-        if estimates_shifts:
-            self.se3_grid_search = FourierSpaceHierarchicaSE3CorrSearch(
-                **se3_grid_search_options
-            )
-        else:
-            se3_grid_search_options.pop("shift_search_range_in_A", None)
-            self.se3_grid_search = FourierSpaceHierarchicaSE3NoShiftSearch(
-                **se3_grid_search_options
-            )
 
         preprocessing_options = _dict_to_options(
             preprocessing_options, DEFAULT_PREPROCESSING_OPTIONS
@@ -163,12 +119,6 @@ class Class2DToolbox(eqx.Module):
             centers_particles=preprocessing_options["centers_particles"],
         )
 
-        # settings
-
-        # self.mask_settings = MaskSettings(
-        #     radius_fraction=mask_options["radius_fraction"],
-        #     rolloff_width=mask_options["rolloff_width"],
-        # )
         self.compute_settings = ComputeSettings(
             n_images_in_parallel=compute_options["n_images_in_parallel"],
             n_classes_in_parallel=compute_options["n_classes_in_parallel"],
@@ -224,6 +174,7 @@ class Class2DToolbox(eqx.Module):
         random_assignments = random_assignments[rand_indices]
         zero_angles = jnp.zeros((n_images, self.n_classes), dtype=float)
         zero_shifts = jnp.zeros((n_images, self.n_classes, 2), dtype=float)
+        class_popuations = jnp.bincount(random_assignments, minlength=self.n_classes)
 
         carry = self.average(
             data=data,
@@ -239,6 +190,7 @@ class Class2DToolbox(eqx.Module):
                 angles=zero_angles,
                 shifts=zero_shifts,
                 assignments=random_assignments,
+                class_populations=class_popuations,
             ),
             centers_rhs=True,
         )
@@ -252,11 +204,9 @@ class Class2DToolbox(eqx.Module):
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
-        # mb_subset_size: int | None = None,
-        subset_indices: NDArrayLike | None = None,
     ) -> Class2DCarry:
         if method == "lloyd":
-            assignments = self.assignment_tool["lloyd"](
+            carry = self.assignment_tool["lloyd"](
                 data=data,
                 carry=carry,
                 rotation_options=self.rotation_options,
@@ -266,7 +216,7 @@ class Class2DToolbox(eqx.Module):
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
             )
         elif method == "hartigan":
-            assignments = self.assignment_tool["hartigan"](
+            carry = self.assignment_tool["hartigan"](
                 data=data,
                 carry=carry,
                 rotation_options=self.rotation_options,
@@ -276,61 +226,10 @@ class Class2DToolbox(eqx.Module):
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
             )
 
-        elif method == "mb-hartigan":
-            assert (
-                subset_indices is not None
-            ), "Subset indices must be provided for mini-batch Hartigan."
-
-            tmp_assignments = self.assignment_tool["hartigan"](
-                data=Class2DData(
-                    images_fft=data["images_fft"][subset_indices],
-                    ctfs=data["ctfs"][subset_indices],
-                    image_config=data["image_config"],
-                    mask=data["mask"],
-                ),
-                carry=Class2DCarry(
-                    class_averages=carry["class_averages"],
-                    angles=carry["angles"][subset_indices],
-                    shifts=carry["shifts"][subset_indices],
-                    assignments=carry["assignments"][subset_indices],
-                ),
-                rotation_options=self.rotation_options,
-                key=None,  # key_temp,
-                uncertainty=0.0,  # uncertainty,
-                n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
-                n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
-            )
-            assignments = carry["assignments"].at[subset_indices].set(tmp_assignments)
-        elif method == "mb-lloyd":
-            assert (
-                subset_indices is not None
-            ), "Subset indices must be provided for mini-batch Lloyd."
-
-            tmp_assignments = self.assignment_tool["lloyd"](
-                data=Class2DData(
-                    images_fft=data["images_fft"][subset_indices],
-                    ctfs=data["ctfs"][subset_indices],
-                    image_config=data["image_config"],
-                    mask=data["mask"],
-                ),
-                carry=Class2DCarry(
-                    class_averages=carry["class_averages"],
-                    angles=carry["angles"][subset_indices],
-                    shifts=carry["shifts"][subset_indices],
-                    assignments=carry["assignments"][subset_indices],
-                ),
-                rotation_options=self.rotation_options,
-                key=None,  # key_temp,
-                uncertainty=0.0,  # uncertainty,
-                n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
-                n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
-            )
-            assignments = carry["assignments"].at[subset_indices].set(tmp_assignments)
         else:
             raise ValueError(
                 f"Invalid assignment method: {method}. Must be 'lloyd' or 'hartigan'."
             )
-        carry["assignments"] = assignments
         return carry
 
     def average(

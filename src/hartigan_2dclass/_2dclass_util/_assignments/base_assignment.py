@@ -13,13 +13,13 @@ class BaseClassAssignment(eqx.Module, strict=True):
     """Base class for cluster assignment in K-means clustering."""
 
     n_classes: eqx.AbstractVar[int]
+    grid_search: eqx.AbstractVar[AbstractHierarchicalSE3Search]
 
     @abc.abstractmethod
     def __call__(
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        grid_search: AbstractHierarchicalSE3Search,
         rotation_options: dict[str, Any],
         *,
         key: PRNGKeyArray | None = None,

@@ -22,8 +22,10 @@ dependencies = [
   "jaxtyping",
   "equinox",
   "cryojax",
+  "cryospax",
   "pydantic",
-  "PyYAML"
+  "PyYAML",
+  "lineax"
 ]
 
 [project.optional-dependencies]

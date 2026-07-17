@@ -6,12 +6,12 @@ import jax.numpy as jnp
 import jax.random as jr
 from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
-from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
+from jaxtyping import Array, Complex, Float, PRNGKeyArray
 
 from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import FourierMask
 
-from .._grid_search import AbstractHierarchicalSE3Search, LloydHierarchicalSE3Search
+from .._grid_search import LloydHierarchicalSE3Search
 from .base_assignment import BaseClassAssignment
 
 
@@ -19,13 +19,13 @@ class LloydClassAssignment(BaseClassAssignment):
     """Class for assigning clusters in K-means clustering using Lloyd's algorithm."""
 
     n_classes: int
+    grid_search: LloydHierarchicalSE3Search
 
     @override
     def __call__(
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        grid_search: AbstractHierarchicalSE3Search,
         rotation_options: dict[str, Any],
         *,
         key: PRNGKeyArray | None = None,
@@ -34,11 +34,6 @@ class LloydClassAssignment(BaseClassAssignment):
         n_classes_in_parallel: int = 1,
         n_angles_in_parallel: int = 1,
     ) -> Class2DCarry:
-        assert isinstance(grid_search, LloydHierarchicalSE3Search), (
-            "LloydClassAssignment requires a LloydHierarchicalSE3Search"
-            " instance for grid_search, "
-            f"but got {type(grid_search).__name__} instead."
-        )
         return _compute_lloyd_assignments(
             images_fft=data["images_fft"],
             ctfs=data["ctfs"],
@@ -47,7 +42,7 @@ class LloydClassAssignment(BaseClassAssignment):
             class_averages=carry["class_averages"],
             image_config=data["image_config"],
             mask=data["mask"],
-            grid_search=grid_search,
+            grid_search=self.grid_search,
             rotation_options=rotation_options,
             key=key,
             uncertainty=uncertainty,
@@ -110,11 +105,8 @@ def _compute_distance_batch_class(
 
 @eqx.filter_jit
 def _compute_lloyd_assignments(
-    images_fft: Complex[Array, "n_images y_dim x_dim"],
-    ctfs: Float[Array, "n_images y_dim x_dim"],
-    class_averages: Complex[Array, "n_classes y_dim x_dim"],
-    image_config: BasicImageConfig,
-    mask: FourierMask,
+    class2d_data: Class2DData,
+    class2d_carry: Class2DCarry,
     grid_search: LloydHierarchicalSE3Search,
     rotation_options: dict[str, Any],
     *,
@@ -123,22 +115,20 @@ def _compute_lloyd_assignments(
     n_images_in_parallel: int,
     n_classes_in_parallel: int,
     n_angles_in_parallel: int,
-) -> tuple[
-    Int[Array, " n_images"], Float[Array, " n_images"], Float[Array, " n_images 2"]
-]:
+) -> Class2DCarry:
     lloyd_loss, angles, shifts = filter_bmap(
         lambda x: _compute_distance_batch_class(
             x[0],
             x[1],
-            class_averages,
-            image_config,
-            mask,
+            class2d_carry["class_averages"],
+            class2d_data["image_config"],
+            class2d_data["mask"],
             grid_search,
             rotation_options,
             n_classes_in_parallel,
             n_angles_in_parallel,
         ),
-        xs=(images_fft, ctfs),
+        xs=(class2d_data["images_fft"], class2d_data["ctfs"]),
         batch_size=n_images_in_parallel,
     )
     if key is None or uncertainty == 0.0:
@@ -155,6 +145,11 @@ def _compute_lloyd_assignments(
         new_assignments = jr.categorical(key, logits)
 
     n_images = new_assignments.shape[0]
-    new_angles = angles[jnp.arange(n_images), new_assignments]
-    new_shifts = shifts[jnp.arange(n_images), new_assignments]
-    return new_assignments, new_angles, new_shifts
+    class2d_carry["assignments"] = new_assignments
+    class2d_carry["angles"] = angles[jnp.arange(n_images), new_assignments]
+    class2d_carry["shifts"] = shifts[jnp.arange(n_images), new_assignments]
+    class2d_carry["class_populations"] = jnp.bincount(
+        new_assignments, minlength=class2d_carry["class_populations"].shape[0]
+    )
+
+    return class2d_carry
