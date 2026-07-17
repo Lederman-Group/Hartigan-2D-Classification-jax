@@ -147,7 +147,7 @@ def _simulate_relion_dataset(
         parameter_file=parameter_file,
         path_to_relion_project=path_to_relion_project,
         mode="w",
-        mrcfile_settings={"overwrite": overwrite},
+        mrcfile_options={"overwrite": overwrite},
     )
 
     simulate_particle_stack(
