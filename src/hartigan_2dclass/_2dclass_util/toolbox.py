@@ -39,7 +39,6 @@ DEFAULT_COMPUTE_OPTIONS = dict(
     n_images_in_parallel=100,
     n_classes_in_parallel=5,
     n_angles_in_parallel=6,
-    n_shifts_in_parallel=4,
 )
 ROTATION_OPTIONS = dict(
     order=1,
@@ -57,7 +56,6 @@ class ComputeSettings(TypedDict):
     n_images_in_parallel: int
     n_classes_in_parallel: int
     n_angles_in_parallel: int
-    n_shifts_in_parallel: int
 
 
 class RotationSettings(TypedDict):
@@ -123,7 +121,6 @@ class Class2DToolbox(eqx.Module):
             n_images_in_parallel=compute_options["n_images_in_parallel"],
             n_classes_in_parallel=compute_options["n_classes_in_parallel"],
             n_angles_in_parallel=compute_options["n_angles_in_parallel"],
-            n_shifts_in_parallel=compute_options["n_shifts_in_parallel"],
         )
         self.rotation_options = rotation_options
 
@@ -172,9 +169,9 @@ class Class2DToolbox(eqx.Module):
         rand_indices = jr.permutation(key, n_images)
         random_assignments = jnp.arange(n_images) % self.n_classes
         random_assignments = random_assignments[rand_indices]
-        zero_angles = jnp.zeros((n_images, self.n_classes), dtype=float)
-        zero_shifts = jnp.zeros((n_images, self.n_classes, 2), dtype=float)
-        class_popuations = jnp.bincount(random_assignments, minlength=self.n_classes)
+        zero_angles = jnp.zeros((n_images,), dtype=float)
+        zero_shifts = jnp.zeros((n_images, 2), dtype=float)
+        class_popuations = jnp.bincount(random_assignments, length=self.n_classes)
 
         carry = self.average(
             data=data,
@@ -224,6 +221,7 @@ class Class2DToolbox(eqx.Module):
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+                averaging_tool=self.averaging_tool,
             )
 
         else:

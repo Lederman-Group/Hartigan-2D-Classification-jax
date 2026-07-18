@@ -1,5 +1,4 @@
 from typing import Any
-from typing_extensions import override
 
 import equinox as eqx
 import jax
@@ -12,21 +11,21 @@ from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
 from .._grid_search import HartiganHierarchicalSE3Search
-from .base_assignment import BaseClassAssignment
 
 
-class HartiganClassAssignment(BaseClassAssignment):
+class HartiganClassAssignment(eqx.Module):  # BaseClassAssignment):
     """Class for assigning clusters in K-means clustering using Hartigan's algorithm."""
 
     n_classes: int
     grid_search: HartiganHierarchicalSE3Search
 
-    @override
+    # @override
     def __call__(
         self,
         data: Class2DData,
         carry: Class2DCarry,
         rotation_options: dict[str, Any],
+        averaging_tool,
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
@@ -42,6 +41,7 @@ class HartiganClassAssignment(BaseClassAssignment):
             rotation_options=rotation_options,
             n_classes_in_parallel=n_classes_in_parallel,
             n_angles_in_parallel=n_angles_in_parallel,
+            averaging_tool=averaging_tool,
         )
 
 
@@ -150,21 +150,26 @@ def _compute_hartigan_score_per_centroid(
     n_angles_in_parallel: int,
 ) -> tuple[Float[Array, ""], Float[Array, ""], Float[Array, "2"]]:
     return jax.lax.cond(
-        jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
-        lambda _: (-jnp.inf, angle, shift),
-        lambda _: _run_grid_search(
-            image_fft,
-            ctf,
-            angle,
-            shift,
-            class_average,
-            centroid_idx,
-            assignment,
-            image_config,
-            mask,
-            grid_search,
-            rotation_options,
-            n_angles_in_parallel,
+        cluster_population == 0,
+        lambda _: (-jnp.inf, jnp.zeros_like(angle), jnp.zeros_like(shift)),
+        lambda _: jax.lax.cond(
+            jnp.logical_and(centroid_idx == assignment, cluster_population <= 1),
+            lambda _: (-jnp.inf, angle, shift),
+            lambda _: _run_grid_search(
+                image_fft,
+                ctf,
+                angle,
+                shift,
+                class_average,
+                centroid_idx,
+                assignment,
+                image_config,
+                mask,
+                grid_search,
+                rotation_options,
+                n_angles_in_parallel,
+            ),
+            operand=None,
         ),
         operand=None,
     )
@@ -179,6 +184,7 @@ def _compute_online_hartigan_assignments(
     rotation_options: dict[str, Any],
     n_classes_in_parallel: int,
     n_angles_in_parallel: int,
+    averaging_tool,
 ) -> Class2DCarry:
     def body_fn(idx, carry: Class2DCarry) -> Class2DCarry:
         old_assignment = carry["assignments"][idx]
@@ -274,6 +280,14 @@ def _compute_online_hartigan_assignments(
         carry["class_averages"] = class_avgs
         carry["shifts"] = carry["shifts"].at[idx].set(opt_shifts[new_assignment])
         carry["angles"] = carry["angles"].at[idx].set(opt_angles[new_assignment])
+
+        # carry = averaging_tool(
+        #     data=class2d_data,
+        #     carry=carry,
+        #     centers_rhs=True,
+        #     rotation_options=rotation_options,
+        #     n_images_in_parallel=1000,
+        # )
 
         return carry
 

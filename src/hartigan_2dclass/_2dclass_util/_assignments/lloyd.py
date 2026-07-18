@@ -35,13 +35,8 @@ class LloydClassAssignment(BaseClassAssignment):
         n_angles_in_parallel: int = 1,
     ) -> Class2DCarry:
         return _compute_lloyd_assignments(
-            images_fft=data["images_fft"],
-            ctfs=data["ctfs"],
-            angles=carry["angles"],
-            shifts=carry["shifts"],
-            class_averages=carry["class_averages"],
-            image_config=data["image_config"],
-            mask=data["mask"],
+            class2d_data=data,
+            class2d_carry=carry,
             grid_search=self.grid_search,
             rotation_options=rotation_options,
             key=key,
@@ -92,9 +87,10 @@ def _compute_distance_batch_class(
         lambda x: _run_grid_search(
             image_fft,
             ctf,
-            x[0],
+            x,
             image_config,
             mask,
+            grid_search,
             rotation_options,
             n_angles_in_parallel,
         ),
@@ -149,7 +145,7 @@ def _compute_lloyd_assignments(
     class2d_carry["angles"] = angles[jnp.arange(n_images), new_assignments]
     class2d_carry["shifts"] = shifts[jnp.arange(n_images), new_assignments]
     class2d_carry["class_populations"] = jnp.bincount(
-        new_assignments, minlength=class2d_carry["class_populations"].shape[0]
+        new_assignments, length=class2d_carry["class_populations"].shape[0]
     )
 
     return class2d_carry

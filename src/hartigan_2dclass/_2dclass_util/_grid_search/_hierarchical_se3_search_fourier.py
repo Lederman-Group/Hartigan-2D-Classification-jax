@@ -210,9 +210,11 @@ class HartiganHierarchicalSE3Search(AbstractHierarchicalSE3Search, strict=True):
     base_indices: Int[Array, " n_base_angles"]
     n_candidates: int
     n_rounds: int
+    shift_search_range_in_A: Float[Array, ""]
 
     def __init__(
         self,
+        shift_search_range_in_A: float,
         base_res: int = 1,
         n_candidates: int = 6,
         n_rounds: int = 5,
@@ -222,6 +224,7 @@ class HartiganHierarchicalSE3Search(AbstractHierarchicalSE3Search, strict=True):
         self.base_res = jnp.asarray(base_res)
         self.base_angles = jnp.rad2deg(_grid_s1(resol=base_res))
         self.base_indices = jnp.arange(len(self.base_angles))
+        self.shift_search_range_in_A = jnp.asarray(shift_search_range_in_A)
 
     @override
     def compute_losses(
@@ -237,7 +240,7 @@ class HartiganHierarchicalSE3Search(AbstractHierarchicalSE3Search, strict=True):
         n_angles_in_parallel: int = 1,
     ) -> tuple[Float[Array, " n_angles 2"], Float[Array, " n_angles"]]:
         return filter_bmap(
-            lambda x: _compute_lloyd_loss_marg_over_angles_and_shifts(
+            lambda x: _compute_hartigan_loss_marg_over_angles_and_shifts(
                 x,
                 image_fft,
                 ctf,
@@ -272,14 +275,13 @@ def _compute_hartigan_loss_marg_over_angles_and_shifts(
     rotation_op_real = RotateFFT(angle, frequency_grid, ctf.dtype, **rotation_options)
 
     class_average_as_array = convert_class_averages_to_array(class_average)
-    adj_ctf2 = rotation_op_real.adj_mv(ctf**2)
 
     rot_class_average = ctf * rotation_op_complex.mv(class_average_as_array)
-    # rot_class_average = mask(rot_class_average)
-    # target_image_fft_m = mask(target_image_fft)
+    rot_class_average = mask(rot_class_average)
+    target_image_fft_m = mask(target_image_fft)
 
     optimal_shift, _ = _estimate_optimal_shift_through_crosscorr(
-        target_image_fft,
+        target_image_fft_m,
         rot_class_average,
         shift_search_area,
         image_config,
@@ -289,8 +291,9 @@ def _compute_hartigan_loss_marg_over_angles_and_shifts(
         frequency_grid / image_config.pixel_size,
     )
 
-    residual = target_image_fft - shift_op.mv(rot_class_average)
+    residual = target_image_fft_m - shift_op.mv(rot_class_average)
 
+    adj_ctf2 = rotation_op_real.adj_mv(ctf**2)
     t1 = jnp.sum(jnp.abs(residual) ** 2)
 
     t21 = class_average.lhs + adj_ctf2
@@ -322,11 +325,11 @@ def _compute_lloyd_loss_marg_over_angles_and_shifts(
     class_average_as_array = convert_class_averages_to_array(class_average)
 
     rot_class_average = ctf * rotation_op.mv(class_average_as_array)
-    # rot_class_average = mask(rot_class_average)
-    # target_image_fft_m = mask(target_image_fft)
+    rot_class_average = mask(rot_class_average)
+    target_image_fft_m = mask(target_image_fft)
 
     optimal_shift, _ = _estimate_optimal_shift_through_crosscorr(
-        target_image_fft,
+        target_image_fft_m,
         rot_class_average,
         shift_search_area,
         image_config,
@@ -336,7 +339,8 @@ def _compute_lloyd_loss_marg_over_angles_and_shifts(
         frequency_grid / image_config.pixel_size,
     )
 
-    loss = jnp.sum((target_image_fft - shift_op.mv(rot_class_average)) ** 2)
+    residual = target_image_fft_m - shift_op.mv(rot_class_average)
+    loss = jnp.sum(jnp.abs(residual) ** 2)
 
     return optimal_shift, loss
 

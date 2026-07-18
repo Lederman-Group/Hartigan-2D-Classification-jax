@@ -53,6 +53,7 @@ class Lloyd2DClass(eqx.Module):
             pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
 
         subset_size = self.toolbox.n_classes * self.batch_size_per_class
+        subset_size = min(subset_size, len(relion_dataset))
 
         print("Running Lloyd's algorithm for 2D classification...")
         phase1_carry, n_iters = _run_2dclass_lloyd_kmeans(
@@ -161,8 +162,8 @@ def _run_2dclass_lloyd_kmeans(
         data=data,
         carry=carry,
         method="lloyd",
-        # key=key_temp,
-        # uncertainty=10.0,
+        key=key_temp,
+        uncertainty=10.0,
     )
     carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
 

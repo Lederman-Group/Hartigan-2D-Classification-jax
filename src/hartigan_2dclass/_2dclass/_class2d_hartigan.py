@@ -53,6 +53,7 @@ class Hartigan2DClass(eqx.Module):
             pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
 
         subset_size = self.toolbox.n_classes * self.batch_size_per_class
+        subset_size = min(subset_size, len(relion_dataset))
 
         print("Running Hartigan's algorithm for 2D classification...")
         phase1_carry, n_iters = _run_2dclass_hartigan_kmeans(
@@ -129,6 +130,8 @@ def _run_2dclass_hartigan_kmeans(
     key_subset, subkey = jr.split(key_subset)
     subset_indices = jr.choice(subkey, n_images, (subset_size,), replace=False)
 
+    print(subset_indices.shape)
+
     data = toolbox.extract_data(
         relion_dataset=relion_dataset,
         indices=subset_indices,
@@ -159,9 +162,9 @@ def _run_2dclass_hartigan_kmeans(
     carry = toolbox.assign(
         data=data,
         carry=carry,
-        method="hartigan",
-        # key=key_temp,
-        # uncertainty=10.0,
+        method="lloyd",
+        key=key_temp,
+        uncertainty=10.0,
     )
     carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
 
@@ -196,6 +199,7 @@ def _run_2dclass_hartigan_kmeans(
             replace=False,
         )
 
+        print("extracting data...")
         data = toolbox.extract_data(
             relion_dataset=relion_dataset,
             indices=subset_indices,
@@ -204,20 +208,26 @@ def _run_2dclass_hartigan_kmeans(
             whitening_filter=whitening_filter,
         )
 
+        print("Running Lloyd's assignment...")
         carry = toolbox.assign(
             data=data,
             carry=carry,
             method="lloyd",
         )
 
+        print("Averaging class averages...")
         carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
 
+        print("Running Hartigan's assignment...")
         carry = toolbox.assign(
             data=data,
             carry=carry,
             method="hartigan",
         )
 
+        # print(carry["angles"], carry["shifts"])
+
+        print("Averaging class averages...")
         carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
 
         if diagnostic_output_dir is not None:
