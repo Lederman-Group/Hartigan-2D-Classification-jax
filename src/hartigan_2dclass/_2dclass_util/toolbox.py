@@ -10,7 +10,12 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import LowpassFilter
 
-from ._assignments import HartiganClassAssignment, LloydClassAssignment
+from ._assignments import (
+    BatchHartiganClassAssignment,
+    HartiganClassAssignment,
+    LloydClassAssignment,
+    OnlineLloydClassAssignment,
+)
 from ._averaging_tool import Class2DAveraging
 from ._data_preprocessing import DatasetPreprocessor
 from ._grid_search import (
@@ -48,8 +53,10 @@ ROTATION_OPTIONS = dict(
 
 
 class _AssignmentTool(TypedDict):
-    lloyd: LloydClassAssignment
-    hartigan: HartiganClassAssignment
+    online_lloyd: OnlineLloydClassAssignment
+    batch_lloyd: LloydClassAssignment
+    online_hartigan: HartiganClassAssignment
+    batch_hartigan: BatchHartiganClassAssignment
 
 
 class ComputeSettings(TypedDict):
@@ -94,10 +101,16 @@ class Class2DToolbox(eqx.Module):
         lloyd_grid_search = LloydHierarchicalSE3Search(**se3_grid_search_options)
         hartigan_grid_search = HartiganHierarchicalSE3Search(**se3_grid_search_options)
         self.assignment_tool = _AssignmentTool(
-            lloyd=LloydClassAssignment(
+            batch_lloyd=LloydClassAssignment(
                 n_classes=n_classes, grid_search=lloyd_grid_search
             ),
-            hartigan=HartiganClassAssignment(
+            batch_hartigan=BatchHartiganClassAssignment(
+                n_classes=n_classes, grid_search=hartigan_grid_search
+            ),
+            online_lloyd=OnlineLloydClassAssignment(
+                n_classes=n_classes, grid_search=lloyd_grid_search
+            ),
+            online_hartigan=HartiganClassAssignment(
                 n_classes=n_classes, grid_search=hartigan_grid_search
             ),
         )
@@ -157,7 +170,7 @@ class Class2DToolbox(eqx.Module):
         key: PRNGKeyArray,
         data: Class2DData,
         frequency_cutoff_in_A: float = 1 / 60.0,
-    ) -> tuple[Class2DCarry, LowpassFilter]:
+    ) -> Class2DCarry:
         frequency_grid = data["image_config"].get_frequency_grid(physical=True, full=True)
         lp_filter = LowpassFilter(
             frequency_grid,
@@ -191,19 +204,27 @@ class Class2DToolbox(eqx.Module):
             ),
             centers_rhs=True,
         )
-        return carry, lp_filter
+
+        class_averages = carry["class_averages"]
+        class_averages = eqx.tree_at(
+            where=lambda x: x.rhs,
+            pytree=class_averages,
+            replace_fn=lambda rhs: lp_filter.get()[None, ...] * rhs,
+        )
+        carry["class_averages"] = class_averages
+        return carry
 
     def assign(
         self,
         data: Class2DData,
         carry: Class2DCarry,
-        method: Literal["lloyd", "hartigan", "mb-hartigan", "mb-lloyd"],
+        method: Literal["on-lloyd", "on-hartigan", "b-hartigan", "b-lloyd"],
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
     ) -> Class2DCarry:
-        if method == "lloyd":
-            carry = self.assignment_tool["lloyd"](
+        if method == "b-lloyd":
+            carry = self.assignment_tool["batch_lloyd"](
                 data=data,
                 carry=carry,
                 rotation_options=self.rotation_options,
@@ -212,8 +233,29 @@ class Class2DToolbox(eqx.Module):
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
             )
-        elif method == "hartigan":
-            carry = self.assignment_tool["hartigan"](
+        elif method == "b-hartigan":
+            carry = self.assignment_tool["batch_hartigan"](
+                data=data,
+                carry=carry,
+                rotation_options=self.rotation_options,
+                key=key,
+                uncertainty=uncertainty,
+                n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
+                n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+            )
+        elif method == "on-lloyd":
+            carry = self.assignment_tool["online_lloyd"](
+                data=data,
+                carry=carry,
+                rotation_options=self.rotation_options,
+                key=key,
+                uncertainty=uncertainty,
+                n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
+                n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+                averaging_tool=self.averaging_tool,
+            )
+        elif method == "on-hartigan":
+            carry = self.assignment_tool["online_hartigan"](
                 data=data,
                 carry=carry,
                 rotation_options=self.rotation_options,

@@ -1,3 +1,5 @@
 from .base_assignment import BaseClassAssignment as BaseClassAssignment
+from .batch_hartigan import BatchHartiganClassAssignment as BatchHartiganClassAssignment
 from .hartigan import HartiganClassAssignment as HartiganClassAssignment
 from .lloyd import LloydClassAssignment as LloydClassAssignment
+from .online_lloyd import OnlineLloydClassAssignment as OnlineLloydClassAssignment

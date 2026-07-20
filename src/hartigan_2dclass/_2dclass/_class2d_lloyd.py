@@ -6,6 +6,7 @@ import cryojax.ndimage as cxim
 import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
+import numpy as np
 from cryospax import RelionParticleDataset
 from jaxtyping import Array, Float, PRNGKeyArray
 from tqdm import tqdm
@@ -23,18 +24,27 @@ from ._compute_final_classes import compute_final_classes
 
 class Lloyd2DClass(eqx.Module):
     max_iters: int
-    batch_size_per_class: int
+    batch_size_per_class: int | None
     toolbox: Class2DToolbox
+    uses_minibatches: bool
 
     def __init__(
         self,
         max_iters: int,
-        batch_size_per_class: int,
         toolbox: Class2DToolbox,
+        *,
+        batch_size_per_class: int | None = None,
+        uses_minibatches: bool = False,
     ):
+        if uses_minibatches:
+            assert batch_size_per_class is not None
+            self.batch_size_per_class = batch_size_per_class
+        else:
+            self.batch_size_per_class = None
+
         self.max_iters = max_iters
-        self.batch_size_per_class = batch_size_per_class
         self.toolbox = toolbox
+        self.uses_minibatches = uses_minibatches
 
     def fit(
         self,
@@ -52,20 +62,32 @@ class Lloyd2DClass(eqx.Module):
                 shutil.rmtree(diagnostic_output_dir)
             pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
 
-        subset_size = self.toolbox.n_classes * self.batch_size_per_class
-        subset_size = min(subset_size, len(relion_dataset))
+        if self.uses_minibatches:
+            assert self.batch_size_per_class is not None
+            subset_size = self.toolbox.n_classes * self.batch_size_per_class
+            subset_size = min(subset_size, len(relion_dataset))
 
-        print("Running Lloyd's algorithm for 2D classification...")
-        phase1_carry, n_iters = _run_2dclass_lloyd_kmeans(
-            key=key,
-            relion_dataset=relion_dataset,
-            subset_size=subset_size,
-            target_box_size=downsample_box_size,
-            whitening_filter=whitening_filter,
-            toolbox=self.toolbox,
-            max_iters=self.max_iters,
-            diagnostic_output_dir=diagnostic_output_dir,
-        )
+            print("Running Lloyd's algorithm for 2D classification...")
+            phase1_carry, n_iters = _run_2dclass_lloyd_kmeans_minibatch(
+                key=key,
+                relion_dataset=relion_dataset,
+                subset_size=subset_size,
+                target_box_size=downsample_box_size,
+                whitening_filter=whitening_filter,
+                toolbox=self.toolbox,
+                max_iters=self.max_iters,
+                diagnostic_output_dir=diagnostic_output_dir,
+            )
+        else:
+            phase1_carry, n_iters = _run_2dclass_lloyd_kmeansn_nobatch(
+                key=key,
+                relion_dataset=relion_dataset,
+                target_box_size=downsample_box_size,
+                whitening_filter=whitening_filter,
+                toolbox=self.toolbox,
+                max_iters=self.max_iters,
+                diagnostic_output_dir=diagnostic_output_dir,
+            )
 
         print("Computing final class averages and assignments...")
         phase2_carry = compute_final_classes(
@@ -110,7 +132,117 @@ class Lloyd2DClass(eqx.Module):
         )
 
 
-def _run_2dclass_lloyd_kmeans(
+def _run_2dclass_lloyd_kmeansn_nobatch(
+    key: PRNGKeyArray,
+    relion_dataset: RelionParticleDataset,
+    target_box_size: int | None,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None,
+    toolbox: Class2DToolbox,
+    *,
+    max_iters: int,
+    diagnostic_output_dir: str | None,
+) -> tuple[Class2DCarry, int]:
+    key_init, key_temp = jr.split(key, 2)
+    n_images = len(relion_dataset)
+
+    data = toolbox.extract_data(
+        relion_dataset=relion_dataset,
+        indices=np.arange(n_images),
+        # downsample_box_size=32,
+        downsample_box_size=target_box_size,
+        whitening_filter=whitening_filter,
+    )
+
+    print("Initializing class averages...")
+    init_resolution = 60.0
+    carry = toolbox.initialize_classes(
+        key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
+    )
+
+    if diagnostic_output_dir is not None:
+        class_avgs_as_array = convert_class_averages_to_array(
+            carry["class_averages"],
+            mask=data["mask"],
+        )
+        plot_class_averages(
+            class_avgs_as_array,
+            carry["assignments"],
+            os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+            padding_factor=toolbox.dataset_preprocessor.padding_factor,
+        )
+
+    carry = toolbox.assign(
+        data=data,
+        carry=carry,
+        method="b-lloyd",
+        key=key_temp,
+        uncertainty=10.0,
+    )
+    carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+
+    old_assignments = carry["assignments"].copy()
+    n_iters = 0
+    # current_box_size = 32
+
+    print("Running iterations...")
+    for i in tqdm(range(max_iters)):
+        n_iters += 1
+
+        carry = toolbox.assign(
+            data=data,
+            carry=carry,
+            method="on-lloyd",
+        )
+
+        # if i == max_iters // 2:
+        #     current_box_size = 64
+
+        #     data = toolbox.extract_data(
+        #         relion_dataset=relion_dataset,
+        #         indices=subset_indices,
+        #         downsample_box_size=current_box_size,
+        #         whitening_filter=whitening_filter,
+        #     )
+
+        #     carry = toolbox.average(
+        #         data=data,
+        #         carry=carry,
+        #         centers_rhs=True if toolbox.estimates_shifts else False,
+        #     )
+
+        # else:
+        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+
+        if diagnostic_output_dir is not None:
+            class_avgs_as_array = convert_class_averages_to_array(
+                carry["class_averages"], mask=data["mask"]
+            )
+            plot_class_averages(
+                class_avgs_as_array,
+                carry["assignments"],
+                os.path.join(diagnostic_output_dir, f"it_{i}_class_averages.png"),
+                padding_factor=toolbox.dataset_preprocessor.padding_factor,
+            )
+            # save all quantities
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, f"it_{i}_quantities.npz"),
+                class_averages_lhs=carry["class_averages"].lhs,
+                class_averages_rhs=carry["class_averages"].rhs,
+                assignments=carry["assignments"],
+                angles=carry["angles"],
+                shifts=carry["shifts"],
+                subset_indices=np.arange(n_images),
+            )
+
+        if jnp.all(carry["assignments"] == old_assignments):
+            break
+        old_assignments = carry["assignments"].copy()
+    print("...done")
+
+    return carry, n_iters
+
+
+def _run_2dclass_lloyd_kmeans_minibatch(
     key: PRNGKeyArray,
     relion_dataset: RelionParticleDataset,
     subset_size: int,
@@ -141,7 +273,7 @@ def _run_2dclass_lloyd_kmeans(
     )
 
     print("Initializing class averages...")
-    carry, lp_filter = toolbox.initialize_classes(
+    carry = toolbox.initialize_classes(
         key=key_init, data=data, frequency_cutoff_in_A=1 / init_resolution
     )
 
@@ -149,7 +281,6 @@ def _run_2dclass_lloyd_kmeans(
         class_avgs_as_array = convert_class_averages_to_array(
             carry["class_averages"],
             mask=data["mask"],
-            lp_filter=lp_filter,
         )
         plot_class_averages(
             class_avgs_as_array,
@@ -161,7 +292,7 @@ def _run_2dclass_lloyd_kmeans(
     carry = toolbox.assign(
         data=data,
         carry=carry,
-        method="lloyd",
+        method="b-lloyd",
         key=key_temp,
         uncertainty=10.0,
     )
@@ -194,7 +325,7 @@ def _run_2dclass_lloyd_kmeans(
         carry = toolbox.assign(
             data=data,
             carry=carry,
-            method="lloyd",
+            method="b-lloyd",
         )
 
         # if i == max_iters // 2:

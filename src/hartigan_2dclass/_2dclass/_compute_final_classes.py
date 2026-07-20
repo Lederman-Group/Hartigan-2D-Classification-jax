@@ -55,7 +55,7 @@ def compute_final_classes(
         carry_batch = toolbox.assign(
             data=data,
             carry=carry_batch,
-            method="lloyd",
+            method="b-lloyd",
             key=None,
             uncertainty=0.0,
         )

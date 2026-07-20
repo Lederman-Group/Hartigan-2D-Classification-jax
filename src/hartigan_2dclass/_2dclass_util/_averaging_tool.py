@@ -75,6 +75,7 @@ class Class2DAveraging(eqx.Module):
                 x,
                 data["image_config"],
                 centers_rhs,
+                mask=data["mask"],
             ),
             xs=jnp.arange(self.n_classes),
             batch_size=1,
@@ -176,7 +177,7 @@ def _adj_rotate_image_batch(
 
 
 @eqx.filter_jit
-@eqx.filter_vmap(in_axes=(None, None, None, 0, None, None), out_axes=(0, 0))
+@eqx.filter_vmap(in_axes=(None, None, None, 0, None, None, None), out_axes=(0, 0))
 def _compute_class_avg(
     adj_images: Complex[Array, "n_images y_dim x_dim"],
     assignments: Int[Array, " n_images"],
@@ -184,6 +185,7 @@ def _compute_class_avg(
     cluster_idx: Int[Array, ""],
     image_config: BasicImageConfig,
     centers_rhs: bool,
+    mask: FourierMask,
 ) -> tuple[Class2DAverage, Float[Array, "2"]]:
     def _masked_sum_reduce():
         where_cluster = jnp.where(cluster_mask, True, False)[:, None, None]
@@ -210,11 +212,12 @@ def _compute_class_avg(
         _masked_sum_reduce,
     )
 
-    coordinate_grid = image_config.get_coordinate_grid(physical=False)
-
-    class_avg = safe_divide(class_avg_rhs, class_avg_lhs)
-
     if centers_rhs:
+        coordinate_grid = image_config.get_coordinate_grid(physical=False)
+        class_avg = convert_class_averages_to_array(
+            Class2DAverage(lhs=class_avg_lhs, rhs=class_avg_rhs),
+            mask=mask,
+        )
         com = _compute_image_com(class_avg, coordinate_grid=coordinate_grid)
         class_avg_rhs = _center_image(
             class_avg_rhs,

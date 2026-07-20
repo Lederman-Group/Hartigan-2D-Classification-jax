@@ -4,6 +4,7 @@ from typing_extensions import override
 
 import cryojax.ndimage as cxim
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
@@ -109,9 +110,9 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
             n_candidates=self.n_candidates,
             curr_res=self.base_res,
         )
-        curr_res = self.base_res + 1
 
-        for _ in range(self.n_rounds):
+        def body_fun(i, carry):
+            next_ind, next_angles = carry
             _, losses = self.compute_losses(
                 next_angles,
                 image_fft,
@@ -123,8 +124,13 @@ class AbstractHierarchicalSE3Search(AbstractGridSearch, strict=True):
                 shift_search_area,
                 n_angles_in_parallel,
             )
-            next_ind, next_angles = self.step(losses, next_ind, curr_res)
-            curr_res += 1
+            # Round i refines the grid at resolution base_res + 1 + i.
+            curr_res = self.base_res + 1 + i
+            return self.step(losses, next_ind, curr_res)
+
+        _, next_angles = jax.lax.fori_loop(
+            0, self.n_rounds, body_fun, (next_ind, next_angles)
+        )
 
         shifts, losses = self.compute_losses(
             next_angles,
@@ -253,6 +259,20 @@ class HartiganHierarchicalSE3Search(AbstractHierarchicalSE3Search, strict=True):
             angles,
             batch_size=n_angles_in_parallel,
         )
+        # return filter_bmap(
+        #     lambda x: _compute_lloyd_loss_marg_over_angles_and_shifts(
+        #         x,
+        #         image_fft,
+        #         ctf,
+        #         class_average,
+        #         shift_search_area,
+        #         image_config,
+        #         rotation_options,
+        #         mask,
+        #     ),
+        #     angles,
+        #     batch_size=n_angles_in_parallel,
+        # )
 
 
 @eqx.filter_vmap(in_axes=(0, None, None, None, None, None, None, None))
