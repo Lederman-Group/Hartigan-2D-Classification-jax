@@ -1,3 +1,0 @@
-from .base_assignment import BaseClassAssignment as BaseClassAssignment
-from .hartigan import HartiganClassAssignment as HartiganClassAssignment
-from .lloyd import LloydClassAssignment as LloydClassAssignment

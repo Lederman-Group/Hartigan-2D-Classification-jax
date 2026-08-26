@@ -20,7 +20,7 @@ from pydantic import (
     PositiveInt,
 )
 
-from ..commands_utils._dataset_simulation_utils import (
+from ._dataset_simulation_utils import (
     simulate_relion_dataset,
 )
 
