@@ -31,6 +31,17 @@ class Class2DAverage(eqx.Module):
 
 
 class Class2DCarry(TypedDict):
+    """Per-image state of a 2D classification run, plus the current class averages.
+
+    All per-image fields (`data_indices`, `assignments`, `angles`, `shifts`) are
+    indexed by position in the *current* image batch, i.e. row `i` of
+    `Class2DData["images_fft"]`. `data_indices[i]` is the index of that image in
+    the underlying `RelionParticleDataset`, so the carry can always be re-paired
+    with the right particles when data is re-extracted (e.g. at a different box
+    size, or after a minibatch subset was drawn).
+    """
+
+    data_indices: Int[Array, " n_images"]
     assignments: Int[Array, " n_images"]
     angles: Float[Array, " n_images"]
     shifts: Float[Array, "n_images 2"]

@@ -35,9 +35,9 @@ class BatchHartiganClassAssignment(eqx.Module):  # BaseClassAssignment):
         return _compute_batch_hartigan_assignments(
             class2d_data=data,
             class2d_carry=carry,
-            n_classes=self.n_classes,
             grid_search=self.grid_search,
             rotation_options=rotation_options,
+            n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
             n_angles_in_parallel=n_angles_in_parallel,
         )
@@ -70,7 +70,7 @@ def _remove_sample_from_class_average(
     return Class2DAverage(
         lhs=class_average.lhs - adj_ctf2,
         rhs=class_average.rhs
-        - rotation_op_complex.adj_mv(ctf * shift_op.adj_mv(image_fft)),
+        - rotation_op_complex.adj_mv(shift_op.adj_mv(ctf * image_fft)),
     )
 
 
@@ -162,7 +162,7 @@ def _hartigan_score_batch_over_centroids(
     angle: Float[Array, ""],
     shift: Float[Array, "2"],
     assignment: Int[Array, ""],
-    class_averages: Complex[Array, "n_classes y_dim x_dim"],
+    class_averages: Class2DAverage,
     class_populations: Int[Array, " n_classes"],
     image_config: BasicImageConfig,
     mask: FourierMask,
@@ -173,7 +173,7 @@ def _hartigan_score_batch_over_centroids(
 ) -> tuple[
     Float[Array, " n_classes"], Float[Array, " n_classes"], Float[Array, " n_classes 2"]
 ]:
-    n_classes = class_averages.shape[0]
+    n_classes = class_averages.lhs.shape[0]
     return filter_bmap(
         lambda x: _compute_hartigan_score_per_centroid(
             image_fft,
@@ -195,45 +195,46 @@ def _hartigan_score_batch_over_centroids(
     )
 
 
-def _reseed_empty_clusters(
-    assignments: Int[Array, " n_images"],
-    angles: Float[Array, " n_images"],
-    shifts: Float[Array, "n_images 2"],
-    min_loss: Float[Array, " n_images"],
-    n_classes: int,
-) -> tuple[
-    Int[Array, " n_images"], Float[Array, " n_images"], Float[Array, "n_images 2"]
-]:
-    """Give every empty cluster a seed by moving the worst-fitting image into it.
+# def _reseed_empty_clusters(
+#     assignments: Int[Array, " n_images"],
+#     angles: Float[Array, " n_images"],
+#     shifts: Float[Array, "n_images 2"],
+#     min_loss: Float[Array, " n_images"],
+#     n_classes: int,
+# ) -> tuple[
+#     Int[Array, " n_images"], Float[Array, " n_images"], Float[Array, "n_images 2"]
+# ]:
+#     """Give every empty cluster a seed by moving the worst-fitting image into it.
 
-    For each empty cluster we pick the still-eligible image with the largest
-    distance to its assigned cluster (the worst fit) and reassign it, resetting
-    its pose to the identity. Only images whose current cluster has more than one
-    member are eligible, so reseeding one cluster never empties another.
-    """
+#     For each empty cluster we pick the still-eligible image with the largest
+#     distance to its assigned cluster (the worst fit) and reassign it, resetting
+#     its pose to the identity. Only images whose current cluster has more than one
+#     member are eligible, so reseeding one cluster never empties another.
+#     """
 
-    def body(c, state):
-        assignments, angles, shifts = state
-        pops = jnp.bincount(assignments, length=n_classes)
-        is_empty = pops[c] == 0
+#     def body(c, state):
+#         assignments, angles, shifts = state
+#         pops = jnp.bincount(assignments, length=n_classes)
+#         is_empty = pops[c] == 0
 
-        # only images sitting in clusters with >1 member can be donated
-        donor_population = pops[assignments]
-        eligible = donor_population > 1
-        candidate_loss = jnp.where(eligible, min_loss, -jnp.inf)
-        cand = jnp.argmax(candidate_loss)
+#         # only images sitting in clusters with >1 member can be donated
+#         donor_population = pops[assignments]
+#         eligible = donor_population > 1
+#         candidate_loss = jnp.where(eligible, min_loss, -jnp.inf)
+#         cand = jnp.argmax(candidate_loss)
 
-        def _reseed(state):
-            assignments, angles, shifts = state
-            return (
-                assignments.at[cand].set(c),
-                angles.at[cand].set(jnp.zeros_like(angles[cand])),
-                shifts.at[cand].set(jnp.zeros_like(shifts[cand])),
-            )
+#         def _reseed(state):
+#             assignments, angles, shifts = state
+#             return (
+#                 assignments.at[cand].set(c),
+#                 angles.at[cand].set(jnp.zeros_like(angles[cand])),
+#                 shifts.at[cand].set(jnp.zeros_like(shifts[cand])),
+#             )
 
-        return jax.lax.cond(is_empty, _reseed, lambda s: s, (assignments, angles, shifts))
+#         return jax.lax.cond(
+#             is_empty, _reseed, lambda s: s, (assignments, angles, shifts))
 
-    return jax.lax.fori_loop(0, n_classes, body, (assignments, angles, shifts))
+#     return jax.lax.fori_loop(0, n_classes, body, (assignments, angles, shifts))
 
 
 @eqx.filter_jit
@@ -276,19 +277,19 @@ def _compute_batch_hartigan_assignments(
     )
 
     new_assignments = jnp.argmin(hartigan_scores, axis=1)
-    min_loss = jnp.min(hartigan_scores, axis=1)
+    # min_loss = jnp.min(hartigan_scores, axis=1)
 
     n_images = new_assignments.shape[0]
     n_classes = class2d_carry["class_populations"].shape[0]
     selected_angles = angles[jnp.arange(n_images), new_assignments]
     selected_shifts = shifts[jnp.arange(n_images), new_assignments]
 
-    # Empty clusters scored +inf above, so none were selected. Reseed them
-    # explicitly with the worst-fitting images (batch analogue of the online
-    # one-image-at-a-time reseed).
-    new_assignments, selected_angles, selected_shifts = _reseed_empty_clusters(
-        new_assignments, selected_angles, selected_shifts, min_loss, n_classes
-    )
+    # # Empty clusters scored +inf above, so none were selected. Reseed them
+    # # explicitly with the worst-fitting images (batch analogue of the online
+    # # one-image-at-a-time reseed).
+    # new_assignments, selected_angles, selected_shifts = _reseed_empty_clusters(
+    #     new_assignments, selected_angles, selected_shifts, min_loss, n_classes
+    # )
 
     class2d_carry["assignments"] = new_assignments
     class2d_carry["angles"] = selected_angles

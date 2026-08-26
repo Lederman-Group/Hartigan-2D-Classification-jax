@@ -67,7 +67,7 @@ def _add_or_remove_sample_from_class_average(
     )
     rotation_op_real = RotateFFT(angle, frequency_grid, ctf.dtype, **rotation_options)
 
-    adj_ctf2 = rotation_op_real.adj_mv(ctf**2)
+    adj_ctf2 = rotation_op_real.adj_mv(jnp.abs(ctf) ** 2)
 
     # Match the from-scratch averaging tool: the forward model is y = T·CTF·R·μ,
     # so the adjoint applies shift-adjoint first (inner) and rotation-adjoint last
@@ -76,7 +76,7 @@ def _add_or_remove_sample_from_class_average(
     class_avg_tmp = Class2DAverage(
         lhs=class_avg_tmp.lhs + sign * adj_ctf2,
         rhs=class_avg_tmp.rhs
-        + sign * rotation_op_complex.adj_mv(ctf * shift_op.adj_mv(image_fft)),
+        + sign * rotation_op_complex.adj_mv(shift_op.adj_mv(ctf * image_fft)),
     )
 
     class_averages = eqx.tree_at(
@@ -158,47 +158,39 @@ def _compute_online_hartigan_assignments(
     averaging_tool,
 ) -> Class2DCarry:
     def body_fn(idx, carry: Class2DCarry) -> Class2DCarry:
-        old_assignment = carry["assignments"][idx]
         class_idxs = jnp.arange(n_classes)
-
-        # check if sample has been assigned to a class
-        # some assignments are -1, this removes that problem
+        old_assignment = carry["assignments"][idx]
+        # some assignments are -1 (unassigned, e.g. a fresh minibatch image)
         has_assignment = jnp.any(class_idxs == old_assignment)
-        class_avgs = carry["class_averages"]
 
-        # Only remove the sample from its current cluster if that cluster has
-        # more than one member. Subtracting the sole member would empty the
-        # cluster; instead we leave it in place. A singleton's average is itself,
-        # so it scores ~0 against its own cluster and stays there naturally.
-        old_population = jnp.where(
-            has_assignment, carry["class_populations"][old_assignment], 0
-        )
-        should_remove = jnp.logical_and(has_assignment, old_population > 1)
-
-        class_avgs = jax.lax.cond(
-            should_remove,
-            lambda _: _add_or_remove_sample_from_class_average(
-                class_avgs,
-                old_assignment,
-                jnp.asarray(-1.0),
-                class2d_data["images_fft"][idx],
-                class2d_data["ctfs"][idx],
-                carry["angles"][idx],
-                carry["shifts"][idx],
-                class2d_data["image_config"],
-                rotation_options,
-            ),
-            lambda _: class_avgs,
-            None,
-        )
-        # keep populations consistent with the removal above
+        # 1) Leave-one-out removal. Unassign the sample, then locally recompute
+        #    its old class from scratch (averaging_tool.update_class). Recomputing
+        #    the sum over the remaining members avoids the float32 cancellation an
+        #    incremental subtraction suffers. Skipped when the sample had no class.
+        carry["assignments"] = carry["assignments"].at[idx].set(-1)
         carry["class_populations"] = jax.lax.cond(
-            should_remove,
-            lambda _: carry["class_populations"].at[old_assignment].add(-1),
-            lambda _: carry["class_populations"],
-            operand=None,
+            has_assignment,
+            lambda p: p.at[old_assignment].add(-1),
+            lambda p: p,
+            carry["class_populations"],
+        )
+        carry = jax.lax.cond(
+            has_assignment,
+            lambda c: averaging_tool.update_class(
+                class2d_data,
+                c,
+                old_assignment,
+                rotation_options,
+                n_images_in_parallel=100,
+            ),
+            lambda c: c,
+            carry,
         )
 
+        # 2) Score the freed sample against every cluster, using the leave-one-out
+        #    averages and decremented populations. An empty cluster scores -inf,
+        #    so the sample reseeds one — this pulls a just-emptied singleton
+        #    straight back instead of letting the cluster die.
         hartigan_scores, opt_angles, opt_shifts = filter_bmap(
             lambda x: _compute_hartigan_score_per_centroid(
                 class2d_data["images_fft"][idx],
@@ -214,47 +206,27 @@ def _compute_online_hartigan_assignments(
                 n_angles_in_parallel,
             ),
             xs=(
-                class_avgs,
+                carry["class_averages"],
                 carry["class_populations"],
             ),
             batch_size=n_classes_in_parallel,
         )
 
         new_assignment = jnp.argmin(hartigan_scores)
+        new_angle = opt_angles[new_assignment]
+        new_shift = opt_shifts[new_assignment]
+
+        # 3) Assign the sample to its new cluster at the grid-search pose, then
+        #    locally recompute only that class (now including this sample).
         carry["assignments"] = carry["assignments"].at[idx].set(new_assignment)
-
-        # carry["class_populations"] = jax.lax.cond(
-        #     has_assignment,
-        #     lambda _: carry["class_populations"].at[old_assignment].add(-1),
-        #     lambda _: carry["class_populations"],
-        #     operand=None,
-        # )
-        # carry["class_populations"] = (
-        #     carry["class_populations"].at[new_assignment].add(1)
-        # )
-
-        # class_avgs =  _add_or_remove_sample_from_class_average(
-        #     class_avgs,
-        #     new_assignment,
-        #     jnp.asarray(1.0),
-        #     class2d_data["images_fft"][idx],
-        #     class2d_data["ctfs"][idx],
-        #     opt_angles[new_assignment],
-        #     opt_shifts[new_assignment],
-        #     class2d_data["image_config"],
-        #     rotation_options,
-        # )
-
-        carry["shifts"] = carry["shifts"].at[idx].set(opt_shifts[new_assignment])
-        carry["angles"] = carry["angles"].at[idx].set(opt_angles[new_assignment])
-        carry["class_populations"] = jnp.bincount(carry["assignments"], length=n_classes)
-
-        # carry["class_averages"] = class_avgs
-        carry = averaging_tool(
-            data=class2d_data,
-            carry=carry,
-            centers_rhs=False,
-            rotation_options=rotation_options,
+        carry["angles"] = carry["angles"].at[idx].set(new_angle)
+        carry["shifts"] = carry["shifts"].at[idx].set(new_shift)
+        carry["class_populations"] = carry["class_populations"].at[new_assignment].add(1)
+        carry = averaging_tool.update_class(
+            class2d_data,
+            carry,
+            new_assignment,
+            rotation_options,
             n_images_in_parallel=100,
         )
 

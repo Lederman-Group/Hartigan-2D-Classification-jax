@@ -22,6 +22,7 @@ from ._grid_search import (
     HartiganHierarchicalSE3Search,
     LloydHierarchicalSE3Search,
 )
+from ._loss import compute_kmeans_loss
 
 
 DEFAULT_MASK_OPTIONS = dict(radius_fraction=0.5, rolloff_width=1.0)
@@ -31,7 +32,6 @@ DEFAULT_PREPROCESSING_OPTIONS = dict(
     window_inner_radius=0.85,
     window_outer_radius=0.95,
     padding_factor=2.0,
-    centers_particles=False,
 )
 
 DEFAULT_SE3_GRID_SEARCH_OPTIONS = dict(
@@ -127,7 +127,6 @@ class Class2DToolbox(eqx.Module):
             window_inner_radius=preprocessing_options["window_inner_radius"],
             window_outer_radius=preprocessing_options["window_outer_radius"],
             padding_factor=preprocessing_options["padding_factor"],
-            centers_particles=preprocessing_options["centers_particles"],
         )
 
         self.compute_settings = ComputeSettings(
@@ -156,6 +155,8 @@ class Class2DToolbox(eqx.Module):
         indices: NDArrayLike,
         downsample_box_size: int | None,
         whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
+        *,
+        centers_particles: bool = False,
     ) -> Class2DData:
         return self.dataset_preprocessor.extract_data(
             relion_dataset=relion_dataset,
@@ -163,6 +164,7 @@ class Class2DToolbox(eqx.Module):
             downsample_box_size=downsample_box_size,
             whitening_filter=whitening_filter,
             n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
+            centers_particles=centers_particles,
         )
 
     def initialize_classes(
@@ -170,7 +172,15 @@ class Class2DToolbox(eqx.Module):
         key: PRNGKeyArray,
         data: Class2DData,
         frequency_cutoff_in_A: float = 1 / 60.0,
+        data_indices: NDArrayLike | None = None,
     ) -> Class2DCarry:
+        """Build a starting carry by assigning images to classes at random.
+
+        `data_indices` are the indices of `data`'s images in the underlying
+        `RelionParticleDataset`; pass the same array given to `extract_data`.
+        Defaults to `arange(n_images)`, which is only correct when `data` was
+        extracted for the whole dataset in order.
+        """
         frequency_grid = data["image_config"].get_frequency_grid(physical=True, full=True)
         lp_filter = LowpassFilter(
             frequency_grid,
@@ -179,6 +189,16 @@ class Class2DToolbox(eqx.Module):
         )
 
         n_images = data["images_fft"].shape[0]
+        if data_indices is None:
+            data_indices = jnp.arange(n_images, dtype=jnp.int32)
+        else:
+            data_indices = jnp.asarray(data_indices, dtype=jnp.int32)
+            if data_indices.shape != (n_images,):
+                raise ValueError(
+                    f"`data_indices` has shape {data_indices.shape}, but `data` holds "
+                    f"{n_images} images. They must be in one-to-one correspondence."
+                )
+
         rand_indices = jr.permutation(key, n_images)
         random_assignments = jnp.arange(n_images) % self.n_classes
         random_assignments = random_assignments[rand_indices]
@@ -197,6 +217,7 @@ class Class2DToolbox(eqx.Module):
                         (self.n_classes, *data["images_fft"].shape[1:]), dtype=complex
                     ),
                 ),
+                data_indices=data_indices,
                 angles=zero_angles,
                 shifts=zero_shifts,
                 assignments=random_assignments,
@@ -280,6 +301,23 @@ class Class2DToolbox(eqx.Module):
             carry=carry,
             rotation_options=self.rotation_options,
             centers_rhs=centers_rhs,
+            n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
+        )
+
+    def compute_kmeans_loss(
+        self,
+        data: Class2DData,
+        carry: Class2DCarry,
+    ) -> Float[Array, ""]:
+        """Compute the k-means loss for the current assignments.
+
+        This is the sum of squared distances between each image and its assigned
+        class average.
+        """
+        return compute_kmeans_loss(
+            data=data,
+            carry=carry,
+            rotation_options=self.rotation_options,
             n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
         )
 

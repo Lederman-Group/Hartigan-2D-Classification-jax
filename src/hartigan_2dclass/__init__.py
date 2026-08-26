@@ -1,7 +1,17 @@
+# import jax as _jax
+
+# Run the library in double precision by default: the incremental class-average
+# update (add/remove a sample) accumulates in a running sum, and in float32 the
+# subtraction suffers catastrophic cancellation -- (1 + eps) - 1 = 0 -- which
+# desyncs it from a from-scratch recompute. Heavy operations (e.g. the grid
+# search) opt back down to float32 locally via `with jax.enable_x64(False)`.
+# _jax.config.update("jax_enable_x64", True)
+
 from . import (
     operators as operators,
 )
 from ._2dclass import (
+    BatchHartigan2DClass as BatchHartigan2DClass,
     Hartigan2DClass as Hartigan2DClass,
     Lloyd2DClass as Lloyd2DClass,
 )

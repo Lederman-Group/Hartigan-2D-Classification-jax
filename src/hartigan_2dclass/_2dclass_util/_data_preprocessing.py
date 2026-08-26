@@ -22,7 +22,6 @@ class DatasetPreprocessor(eqx.Module):
     window_inner_radius: float
     window_outer_radius: float
     padding_factor: float
-    centers_particles: bool
 
     def __init__(
         self,
@@ -32,7 +31,6 @@ class DatasetPreprocessor(eqx.Module):
         window_inner_radius=0.85,
         window_outer_radius=0.99,
         padding_factor=2.0,
-        centers_particles=False,
     ):
         self.mask_radius_fraction = mask_radius_fraction
         self.mask_rolloff_width = mask_rolloff_width
@@ -40,7 +38,6 @@ class DatasetPreprocessor(eqx.Module):
         self.window_inner_radius = window_inner_radius
         self.window_outer_radius = window_outer_radius
         self.padding_factor = padding_factor
-        self.centers_particles = centers_particles
 
     def compute_whitening_filter(
         self,
@@ -57,8 +54,9 @@ class DatasetPreprocessor(eqx.Module):
         self,
         relion_dataset: RelionParticleDataset,
         indices: NDArrayLike,
-        downsample_box_size: int | None,
-        whitening_filter: Float[Array, "y_dim x_dim"] | None,
+        downsample_box_size: int | None = None,
+        whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
+        centers_particles: bool = False,
         *,
         n_images_in_parallel: int,
     ) -> Class2DData:
@@ -68,7 +66,7 @@ class DatasetPreprocessor(eqx.Module):
         images = jnp.asarray(relion_stack["images"])
 
         # (optional) Center Particles
-        if self.centers_particles:
+        if centers_particles:
             images = center_particle_stack(
                 images,
                 relion_stack["parameters"]["pose"],

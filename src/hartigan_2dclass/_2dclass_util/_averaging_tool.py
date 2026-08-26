@@ -2,7 +2,6 @@ from typing import Any
 
 import cryojax.ndimage as cxim
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
 from cryojax.simulator import BasicImageConfig
@@ -47,9 +46,91 @@ class Class2DAveraging(eqx.Module):
         centers_rhs: bool = False,
         n_images_in_parallel: int = 1,
     ) -> Class2DCarry:
-        # print("Adjoint images")
+        images_with_ctf = data["ctfs"] * data["images_fft"]
+        ctfs_squared = jnp.abs(data["ctfs"]) ** 2
+
+        # lhs (sum of adjoint CTF^2) is shift-invariant, so accumulate it once.
+        adj_ctfs2 = _adj_rotate_image_batch(
+            ctfs_squared,
+            carry["angles"],
+            data["image_config"],
+            rotation_options=rotation_options,
+            n_images_in_parallel=n_images_in_parallel,
+        )
+        lhs = _accumulate_per_class(adj_ctfs2, carry["assignments"], self.n_classes)
+
+        # rhs depends on the per-particle shifts, so accumulate it separately.
         adj_images = _adj_rotate_and_translate_image_batch(
-            data["ctfs"] * data["images_fft"],
+            images_with_ctf,
+            carry["angles"],
+            carry["shifts"],
+            data["image_config"],
+            rotation_options=rotation_options,
+            n_images_in_parallel=n_images_in_parallel,
+        )
+        rhs = _accumulate_per_class(adj_images, carry["assignments"], self.n_classes)
+
+        shifts = carry["shifts"]
+        if centers_rhs:
+            # Fold each class' centre-of-mass into its members' shifts, then
+            # RE-ACCUMULATE the rhs at the updated shifts. We must not phase-shift
+            # the summed rhs: rotation and translation do not commute, so that
+            # would leave rhs != sum_i contribution(i, shift_i) and break the
+            # incremental add/remove update. lhs is shift-invariant and reused.
+            coms = _class_center_of_mass(lhs, rhs, data["image_config"], data["mask"])
+            shifts = shifts + coms[carry["assignments"], ...]
+            adj_images = _adj_rotate_and_translate_image_batch(
+                images_with_ctf,
+                carry["angles"],
+                shifts,
+                data["image_config"],
+                rotation_options=rotation_options,
+                n_images_in_parallel=n_images_in_parallel,
+            )
+            rhs = _accumulate_per_class(adj_images, carry["assignments"], self.n_classes)
+
+        return Class2DCarry(
+            class_averages=Class2DAverage(lhs=lhs, rhs=rhs),
+            data_indices=carry["data_indices"],
+            angles=carry["angles"],
+            shifts=shifts,
+            assignments=carry["assignments"],
+            class_populations=carry["class_populations"],
+        )
+
+    def update_class(
+        self,
+        data: Class2DData,
+        carry: Class2DCarry,
+        class_idx: Int[Array, ""],
+        rotation_options: dict[str, Any],
+        *,
+        n_images_in_parallel: int = 1,
+    ) -> Class2DCarry:
+        """Recompute ``lhs``/``rhs`` for a single class from scratch (local update).
+
+        Only ``class_idx`` is touched; every other class average is passed through
+        unchanged. Recomputing the sum over that class' members avoids the float32
+        cancellation an incremental add/remove suffers, while doing far less work
+        than a full :meth:`__call__` when only one class changed. No re-centering
+        is applied (the poses in ``carry`` are used as-is).
+
+        Note: the per-class *sum* is local, but the adjoint transforms are still
+        computed over all images (dense batching). Updating several classes per
+        step therefore recomputes those adjoints each call.
+        """
+        images_with_ctf = data["ctfs"] * data["images_fft"]
+        ctfs_squared = jnp.abs(data["ctfs"]) ** 2
+
+        adj_ctfs2 = _adj_rotate_image_batch(
+            ctfs_squared,
+            carry["angles"],
+            data["image_config"],
+            rotation_options=rotation_options,
+            n_images_in_parallel=n_images_in_parallel,
+        )
+        adj_images = _adj_rotate_and_translate_image_batch(
+            images_with_ctf,
             carry["angles"],
             carry["shifts"],
             data["image_config"],
@@ -57,36 +138,23 @@ class Class2DAveraging(eqx.Module):
             n_images_in_parallel=n_images_in_parallel,
         )
 
-        # print("Adjoint ctfs^2")
-        adj_ctfs2 = _adj_rotate_image_batch(
-            jnp.abs(data["ctfs"]) ** 2,
-            carry["angles"],
-            data["image_config"],
-            rotation_options=rotation_options,
-            n_images_in_parallel=n_images_in_parallel,
-        )
+        cluster_mask = (carry["assignments"] == class_idx)[:, None, None]
+        lhs_c = jnp.sum(adj_ctfs2, axis=0, where=cluster_mask)
+        rhs_c = jnp.sum(adj_images, axis=0, where=cluster_mask)
 
-        # print("averaging")
-        class_averages, centers_of_mass = filter_bmap(
-            lambda x: _compute_class_avg(
-                adj_images,
-                carry["assignments"],
-                adj_ctfs2,
-                x,
-                data["image_config"],
-                centers_rhs,
-                mask=data["mask"],
+        class_averages = eqx.tree_at(
+            lambda x: (x.lhs, x.rhs),
+            carry["class_averages"],
+            replace=(
+                carry["class_averages"].lhs.at[class_idx].set(lhs_c),
+                carry["class_averages"].rhs.at[class_idx].set(rhs_c),
             ),
-            xs=jnp.arange(self.n_classes),
-            batch_size=1,
         )
-
-        shifts = carry["shifts"] + centers_of_mass[carry["assignments"], ...]
-
         return Class2DCarry(
             class_averages=class_averages,
+            data_indices=carry["data_indices"],
             angles=carry["angles"],
-            shifts=shifts,
+            shifts=carry["shifts"],
             assignments=carry["assignments"],
             class_populations=carry["class_populations"],
         )
@@ -177,58 +245,53 @@ def _adj_rotate_image_batch(
 
 
 @eqx.filter_jit
-@eqx.filter_vmap(in_axes=(None, None, None, 0, None, None, None), out_axes=(0, 0))
-def _compute_class_avg(
-    adj_images: Complex[Array, "n_images y_dim x_dim"],
+@eqx.filter_vmap(in_axes=(None, None, 0), out_axes=0)
+def _accumulate_over_cluster(
+    per_image_contribution: Complex[Array, "n_images y_dim x_dim"],
     assignments: Int[Array, " n_images"],
-    adj_ctfs2: Complex[Array, "n_images y_dim x_dim"],
     cluster_idx: Int[Array, ""],
-    image_config: BasicImageConfig,
-    centers_rhs: bool,
-    mask: FourierMask,
-) -> tuple[Class2DAverage, Float[Array, "2"]]:
-    def _masked_sum_reduce():
-        where_cluster = jnp.where(cluster_mask, True, False)[:, None, None]
-        _class_avg_lhs = jnp.sum(
-            adj_ctfs2,
-            axis=0,
-            where=where_cluster,
-        )
-        _class_avg_rhs = jnp.sum(
-            adj_images,
-            axis=0,
-            where=where_cluster,
-        )
-        return _class_avg_lhs, _class_avg_rhs
+) -> Complex[Array, "y_dim x_dim"]:
+    """Sum a per-image contribution over the members of one cluster.
 
-    def _dummy_reduce():
-        return jnp.zeros_like(adj_ctfs2[0]), jnp.zeros_like(adj_images[0])
+    An empty cluster sums to zero (``jnp.sum`` over an all-False ``where``).
+    """
+    cluster_mask = (assignments == cluster_idx)[:, None, None]
+    return jnp.sum(per_image_contribution, axis=0, where=cluster_mask)
 
-    cluster_mask = assignments == cluster_idx
 
-    class_avg_lhs, class_avg_rhs = jax.lax.cond(
-        jnp.isclose(jnp.sum(cluster_mask), 0.0),
-        _dummy_reduce,
-        _masked_sum_reduce,
+def _accumulate_per_class(
+    per_image_contribution: Complex[Array, "n_images y_dim x_dim"],
+    assignments: Int[Array, " n_images"],
+    n_classes: int,
+) -> Complex[Array, "n_classes y_dim x_dim"]:
+    """Accumulate a per-image contribution into each class, one class at a time.
+
+    Called independently for the lhs (adjoint CTF^2, shift-invariant) and the rhs
+    (adjoint images, shift-dependent), so re-centering only re-accumulates the rhs.
+    """
+    return filter_bmap(
+        lambda cluster_idx: _accumulate_over_cluster(
+            per_image_contribution, assignments, cluster_idx
+        ),
+        xs=jnp.arange(n_classes),
+        batch_size=1,
     )
 
-    if centers_rhs:
-        coordinate_grid = image_config.get_coordinate_grid(physical=False)
-        class_avg = convert_class_averages_to_array(
-            Class2DAverage(lhs=class_avg_lhs, rhs=class_avg_rhs),
-            mask=mask,
-        )
-        com = _compute_image_com(class_avg, coordinate_grid=coordinate_grid)
-        class_avg_rhs = _center_image(
-            class_avg_rhs,
-            center_of_mass=com,
-            image_config=image_config,
-        )
 
-    else:
-        com = jnp.zeros(2)
-
-    return Class2DAverage(lhs=class_avg_lhs, rhs=class_avg_rhs), com
+@eqx.filter_jit
+@eqx.filter_vmap(in_axes=(0, 0, None, None), out_axes=0)
+def _class_center_of_mass(
+    lhs: Complex[Array, "y_dim x_dim"],
+    rhs: Complex[Array, "y_dim x_dim"],
+    image_config: BasicImageConfig,
+    mask: FourierMask,
+) -> Float[Array, "2"]:
+    """Centre of mass of a class average (empty classes return the origin)."""
+    coordinate_grid = image_config.get_coordinate_grid(physical=False)
+    class_avg = convert_class_averages_to_array(
+        Class2DAverage(lhs=lhs, rhs=rhs),  # mask=mask
+    )
+    return _compute_image_com(class_avg, coordinate_grid=coordinate_grid)
 
 
 def _compute_image_com(
@@ -246,27 +309,6 @@ def _compute_image_com(
     y_center = (weights * coordinate_grid[..., 1]).sum() / mass
 
     return jnp.array([x_center, y_center])
-
-
-@eqx.filter_jit
-def _center_image(
-    image_fft: Complex[Array, "y_dim x_dim"],
-    center_of_mass: Float[Array, "2"],
-    image_config: BasicImageConfig,
-) -> Complex[Array, "y_dim x_dim"]:
-    frequency_grid = image_config.get_frequency_grid(
-        physical=True, padding=False, full=True
-    )
-    shift_op = PhaseShiftFFT(center_of_mass, frequency_grid)
-    # transf_image = cxim.fftn(
-    #     cxim.pad_to_shape(cxim.ifftn(image_fft), image_config.padded_shape)
-    # )
-    # transf_image = shift_op.adj_mv(transf_image)
-    transf_image = shift_op.adj_mv(image_fft)
-    # transf_image = cxim.ifftn(
-    # cxim.crop_to_shape(transf_image, shape=image_config.shape)
-    # )
-    return transf_image
 
 
 @eqx.filter_jit

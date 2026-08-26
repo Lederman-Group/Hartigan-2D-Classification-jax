@@ -20,6 +20,10 @@ from .._2dclass_util import (
 )
 from ._base_classes import Class2DSolution
 from ._compute_final_classes import compute_final_classes
+from ._utils import (
+    load_carry_from_checkpoint,
+    restart_carry_for_subset,
+)
 
 
 class Hartigan2DClass(eqx.Module):
@@ -54,13 +58,24 @@ class Hartigan2DClass(eqx.Module):
         whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
         *,
         diagnostic_output_dir: str | None = None,
+        continue_from: str | None = None,
+        start_iter: int = 0,
     ) -> Class2DSolution:
-        # Check if diagnostic output dir exists, if not create it
+        # Load the restart checkpoint before touching the output directory, since
+        # `continue_from` may point at a file inside it.
+        initial_carry = (
+            load_carry_from_checkpoint(continue_from, self.toolbox.n_classes)
+            if continue_from is not None
+            else None
+        )
+
+        # Check if diagnostic output dir exists, if not create it. On a fresh run
+        # (start_iter == 0) wipe it; when resuming, keep the existing checkpoints
+        # and append to them.
         if diagnostic_output_dir is not None:
-            # delete if it exists
-            if pathlib.Path(diagnostic_output_dir).exists():
+            if start_iter == 0 and pathlib.Path(diagnostic_output_dir).exists():
                 shutil.rmtree(diagnostic_output_dir)
-            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=False)
+            pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=True)
 
         print("Running Hartigan's algorithm for 2D classification...")
         if self.uses_minibatches:
@@ -77,6 +92,8 @@ class Hartigan2DClass(eqx.Module):
                 toolbox=self.toolbox,
                 max_iters=self.max_iters,
                 diagnostic_output_dir=diagnostic_output_dir,
+                initial_carry=initial_carry,
+                start_iter=start_iter,
             )
         else:
             phase1_carry, n_iters = _run_2dclass_hartigan_kmeans_nobatch(
@@ -87,6 +104,8 @@ class Hartigan2DClass(eqx.Module):
                 toolbox=self.toolbox,
                 max_iters=self.max_iters,
                 diagnostic_output_dir=diagnostic_output_dir,
+                initial_carry=initial_carry,
+                start_iter=start_iter,
             )
 
         print("Computing final class averages and assignments...")
@@ -120,6 +139,7 @@ class Hartigan2DClass(eqx.Module):
                 assignments=phase2_carry["assignments"],
                 angles=phase2_carry["angles"],
                 shifts=phase2_carry["shifts"],
+                data_indices=phase2_carry["data_indices"],
                 n_iters=n_iters,
             )
 
@@ -145,6 +165,8 @@ def _run_2dclass_hartigan_kmeans_minibatch(
     *,
     max_iters: int,
     diagnostic_output_dir: str | None,
+    initial_carry: Class2DCarry | None = None,
+    start_iter: int = 0,
 ) -> tuple[Class2DCarry, int]:
     n_images = len(relion_dataset)
 
@@ -162,40 +184,49 @@ def _run_2dclass_hartigan_kmeans_minibatch(
         whitening_filter=whitening_filter,
     )
 
-    print("Initializing class averages...")
-    carry = toolbox.initialize_classes(
-        key=key_init,
-        data=data,
-    )
-
-    if diagnostic_output_dir is not None:
-        class_avgs_as_array = convert_class_averages_to_array(
-            carry["class_averages"],
-            mask=data["mask"],
-        )
-        plot_class_averages(
-            class_avgs_as_array,
-            carry["assignments"],
-            os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
-            padding_factor=toolbox.dataset_preprocessor.padding_factor,
+    if initial_carry is None:
+        print("Initializing class averages...")
+        carry = toolbox.initialize_classes(
+            key=key_init,
+            data=data,
+            data_indices=subset_indices,
         )
 
-    carry = toolbox.assign(
-        data=data,
-        carry=carry,
-        method="b-lloyd",
-        key=key_temp,
-        uncertainty=10.0,
-    )
-    carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+        if diagnostic_output_dir is not None:
+            class_avgs_as_array = convert_class_averages_to_array(
+                carry["class_averages"],
+                mask=data["mask"],
+            )
+            plot_class_averages(
+                class_avgs_as_array,
+                carry["assignments"],
+                os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+                padding_factor=toolbox.dataset_preprocessor.padding_factor,
+            )
 
-    n_iters = 0
+        carry = toolbox.assign(
+            data=data,
+            carry=carry,
+            method="b-lloyd",
+            key=key_temp,
+            uncertainty=10.0,
+        )
+        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+    else:
+        print("Continuing from a saved checkpoint...")
+        carry = restart_carry_for_subset(
+            initial_carry["class_averages"], subset_indices, toolbox.n_classes
+        )
+
+    n_iters = start_iter
 
     # ordered_indices = jnp.arange(n_images)
     # current_box_size = 32
-
+    old_assignments = carry["assignments"].copy()
+    old_shifts = carry["shifts"].copy()
+    old_angles = carry["angles"].copy()
     print("Running Hartigan iterations...")
-    for i in tqdm(range(max_iters), desc="iter"):
+    for i in tqdm(range(max_iters - start_iter), desc="iter"):
         # if i == max_iters // 2:
         #     current_box_size = 64
 
@@ -213,6 +244,8 @@ def _run_2dclass_hartigan_kmeans_minibatch(
         #     )
 
         key_subset, subkey = jr.split(key_subset)
+        # old_subset_indices = subset_indices.copy()
+
         subset_indices = jr.choice(
             subkey,
             n_images,
@@ -229,14 +262,26 @@ def _run_2dclass_hartigan_kmeans_minibatch(
             whitening_filter=whitening_filter,
         )
 
-        # print("Running Lloyd's assignment...")
+        # Restore the state of images that also appeared in the previous subset;
+        # genuinely new images start unassigned (see carry_over_subset_state).
+        # carry = carry_over_subset_state(
+        #     carry,
+        #     old_subset_indices=old_subset_indices,
+        #     new_subset_indices=subset_indices,
+        #     n_images=n_images,
+        #     n_classes=toolbox.n_classes,
+        # )
+
+        # carry["assignments"] = jnp.full((subset_size,), -1, dtype=jnp.int32)
+        # `data` was re-extracted for a new subset, so the carry's per-image rows
+        # now refer to those particles.
+        carry["data_indices"] = jnp.asarray(subset_indices, dtype=jnp.int32)
+
         carry = toolbox.assign(
             data=data,
             carry=carry,
             method="b-lloyd",
         )
-
-        # print("Averaging class averages...")
         carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
 
         # print("Running Hartigan's assignment...")
@@ -273,8 +318,19 @@ def _run_2dclass_hartigan_kmeans_minibatch(
                 angles=carry["angles"],
                 shifts=carry["shifts"],
                 subset_indices=subset_indices,
+                data_indices=carry["data_indices"],
             )
         n_iters += 1
+
+        if (
+            jnp.all(carry["assignments"] == old_assignments)
+            and jnp.allclose(carry["shifts"], old_shifts)
+            and jnp.allclose(carry["angles"], old_angles)
+        ):
+            break
+        old_assignments = carry["assignments"].copy()
+        old_shifts = carry["shifts"].copy()
+        old_angles = carry["angles"].copy()
 
         # if jnp.all(carry["assignments"] == old_assignments):
         #     break
@@ -295,6 +351,8 @@ def _run_2dclass_hartigan_kmeans_nobatch(
     *,
     max_iters: int,
     diagnostic_output_dir: str | None,
+    initial_carry: Class2DCarry | None = None,
+    start_iter: int = 0,
 ) -> tuple[Class2DCarry, int]:
     n_images = len(relion_dataset)
 
@@ -308,40 +366,61 @@ def _run_2dclass_hartigan_kmeans_nobatch(
         whitening_filter=whitening_filter,
     )
 
-    print("Initializing class averages...")
-    carry = toolbox.initialize_classes(
-        key=key_init,
-        data=data,
-    )
-
-    if diagnostic_output_dir is not None:
-        class_avgs_as_array = convert_class_averages_to_array(
-            carry["class_averages"],
-            mask=data["mask"],
-        )
-        plot_class_averages(
-            class_avgs_as_array,
-            carry["assignments"],
-            os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
-            padding_factor=toolbox.dataset_preprocessor.padding_factor,
+    if initial_carry is None:
+        print("Initializing class averages...")
+        carry = toolbox.initialize_classes(
+            key=key_init,
+            data=data,
+            data_indices=np.arange(n_images),
         )
 
-    # carry = toolbox.assign(
-    #     data=data,
-    #     carry=carry,
-    #     method="b-lloyd",
-    #     key=key_temp,
-    #     uncertainty=10.0,
-    # )
-    # carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+        if diagnostic_output_dir is not None:
+            class_avgs_as_array = convert_class_averages_to_array(
+                carry["class_averages"],
+                mask=data["mask"],
+            )
+            plot_class_averages(
+                class_avgs_as_array,
+                carry["assignments"],
+                os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
+                padding_factor=toolbox.dataset_preprocessor.padding_factor,
+            )
+            jnp.savez(
+                os.path.join(diagnostic_output_dir, "initial_quantities.npz"),
+                class_averages_lhs=carry["class_averages"].lhs,
+                class_averages_rhs=carry["class_averages"].rhs,
+                assignments=carry["assignments"],
+                angles=carry["angles"],
+                shifts=carry["shifts"],
+                subset_indices=np.arange(n_images),
+                data_indices=carry["data_indices"],
+            )
 
-    n_iters = 0
+        # carry = toolbox.assign(
+        #     data=data,
+        #     carry=carry,
+        #     method="b-lloyd",
+        #     key=key_temp,
+        #     uncertainty=10.0,
+        # )
+        # carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+    else:
+        print("Continuing from a saved checkpoint...")
+        carry = initial_carry
+        # `data` holds the whole dataset in order, so that is what the carry's
+        # per-image rows line up with regardless of how the checkpoint was made.
+        carry["data_indices"] = jnp.arange(n_images, dtype=jnp.int32)
+
+    n_iters = start_iter
 
     # ordered_indices = jnp.arange(n_images)
     # current_box_size = 32
 
+    old_assignments = carry["assignments"].copy()
+    old_shifts = carry["shifts"].copy()
+    old_angles = carry["angles"].copy()
     print("Running Hartigan iterations...")
-    for i in tqdm(range(max_iters), desc="iter"):
+    for i in tqdm(range(max_iters - start_iter), desc="iter"):
         # if i == max_iters // 2:
         #     current_box_size = 64
 
@@ -387,8 +466,19 @@ def _run_2dclass_hartigan_kmeans_nobatch(
                 angles=carry["angles"],
                 shifts=carry["shifts"],
                 subset_indices=np.arange(n_images),
+                data_indices=carry["data_indices"],
             )
         n_iters += 1
+
+        if (
+            jnp.all(carry["assignments"] == old_assignments)
+            and jnp.allclose(carry["shifts"], old_shifts)
+            and jnp.allclose(carry["angles"], old_angles)
+        ):
+            break
+        old_assignments = carry["assignments"].copy()
+        old_shifts = carry["shifts"].copy()
+        old_angles = carry["angles"].copy()
 
         # if jnp.all(carry["assignments"] == old_assignments):
         #     break

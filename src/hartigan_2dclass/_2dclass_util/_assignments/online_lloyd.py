@@ -124,8 +124,6 @@ def _compute_online_lloyd_assignments(
     averaging_tool,
 ) -> Class2DCarry:
     def body_fn(idx, carry: Class2DCarry) -> Class2DCarry:
-        # old_assignment = carry["assignments"][idx]
-
         lloyd_scores, opt_angles, opt_shifts = filter_bmap(
             lambda x: _compute_lloyd_score_per_centroid(
                 class2d_data["images_fft"][idx],
@@ -147,43 +145,44 @@ def _compute_online_lloyd_assignments(
 
         # remove where the sample used to be, using the pose it was added with
         # (indexed by image `idx`, not by the class `old_assignment`)
-        # class_avgs =  _add_or_remove_sample_from_class_average(
-        #     class_avgs,
-        #     old_assignment,
-        #     jnp.asarray(-1.0),
-        #     class2d_data["images_fft"][idx],
-        #     class2d_data["ctfs"][idx],
-        #     carry["angles"][idx],
-        #     carry["shifts"][idx],
-        #     class2d_data["image_config"],
-        #     rotation_options,
-        # )
+        old_assignment = carry["assignments"][idx]
+        class_avgs = _add_or_remove_sample_from_class_average(
+            class_avgs,
+            old_assignment,
+            jnp.asarray(-1.0),
+            class2d_data["images_fft"][idx],
+            class2d_data["ctfs"][idx],
+            carry["angles"][idx],
+            carry["shifts"][idx],
+            class2d_data["image_config"],
+            rotation_options,
+        )
 
-        # # add to new class
-        # class_avgs =  _add_or_remove_sample_from_class_average(
-        #     class_avgs,
-        #     new_assignment,
-        #     jnp.asarray(1.0),
-        #     class2d_data["images_fft"][idx],
-        #     class2d_data["ctfs"][idx],
-        #     opt_angles[new_assignment],
-        #     opt_shifts[new_assignment],
-        #     class2d_data["image_config"],
-        #     rotation_options,
-        # )
+        # add to new class
+        class_avgs = _add_or_remove_sample_from_class_average(
+            class_avgs,
+            new_assignment,
+            jnp.asarray(1.0),
+            class2d_data["images_fft"][idx],
+            class2d_data["ctfs"][idx],
+            opt_angles[new_assignment],
+            opt_shifts[new_assignment],
+            class2d_data["image_config"],
+            rotation_options,
+        )
 
         carry["shifts"] = carry["shifts"].at[idx].set(opt_shifts[new_assignment])
         carry["angles"] = carry["angles"].at[idx].set(opt_angles[new_assignment])
         carry["class_populations"] = jnp.bincount(carry["assignments"], length=n_classes)
         carry["class_averages"] = class_avgs
 
-        carry = averaging_tool(
-            data=class2d_data,
-            carry=carry,
-            centers_rhs=False,
-            rotation_options=rotation_options,
-            n_images_in_parallel=100,
-        )
+        # carry = averaging_tool(
+        #     data=class2d_data,
+        #     carry=carry,
+        #     centers_rhs=False,
+        #     rotation_options=rotation_options,
+        #     n_images_in_parallel=100,
+        # )
 
         return carry
 

@@ -43,6 +43,7 @@ def compute_final_classes(
 
         subset_size = len(batch_indices)
         carry_batch = Class2DCarry(
+            data_indices=jnp.asarray(batch_indices, dtype=jnp.int32),
             angles=jnp.zeros((subset_size, n_classes)),
             shifts=jnp.zeros((subset_size, n_classes, 2)),
             assignments=jnp.ones((subset_size,), dtype=np.int32) * -1,
@@ -76,6 +77,8 @@ def compute_final_classes(
 
     return Class2DCarry(
         class_averages=class_averages,
+        # Every image of the dataset was visited, in order.
+        data_indices=jnp.arange(n_images, dtype=jnp.int32),
         angles=jnp.asarray(angles),
         shifts=jnp.asarray(shifts),
         assignments=jnp.asarray(assignments),

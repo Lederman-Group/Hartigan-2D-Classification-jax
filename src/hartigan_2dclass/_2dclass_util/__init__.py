@@ -14,4 +14,9 @@ from ._grid_search import (
     HartiganHierarchicalSE3Search as HartiganHierarchicalSE3Search,
     LloydHierarchicalSE3Search as LloydHierarchicalSE3Search,
 )
+
+# Imported last: `_postprocessing` depends on `toolbox`.
+from ._postprocessing import (  # noqa: E402
+    align_to_assigned_classes as align_to_assigned_classes,
+)
 from .toolbox import Class2DToolbox as Class2DToolbox

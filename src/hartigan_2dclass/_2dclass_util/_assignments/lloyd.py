@@ -73,7 +73,7 @@ def _run_grid_search(
 def _compute_distance_batch_class(
     image_fft: Complex[Array, "y_dim x_dim"],
     ctf: Float[Array, "y_dim x_dim"],
-    class_averages: Complex[Array, "n_classes y_dim x_dim"],
+    class_averages: Class2DAverage,
     image_config: BasicImageConfig,
     mask: FourierMask,
     grid_search: LloydHierarchicalSE3Search,
