@@ -13,7 +13,6 @@ from jaxtyping import Array, Complex, Float, Int
 from hartigan_2dclass.core import Class2DAverage
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
-from ..._fourier_utils import ifftn
 from ...jax_util import safe_divide
 from .._averaging_tool import convert_class_averages_to_array
 from ._base_grid_search import AbstractGridSearch
@@ -380,8 +379,13 @@ def _estimate_optimal_shift_through_crosscorr(
     shift_search_area: Float[Array, " y_dim x_dim"],
     image_config: BasicImageConfig,
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
-    cross_corr_image = jnp.abs(ifftn(target_image_fft * template_image_fft.conj()))
+    cross_corr_image = jnp.abs(
+        jnp.fft.ifftn(target_image_fft * template_image_fft.conj())
+    )
+    cross_corr_image = jnp.fft.fftshift(cross_corr_image)
+
     cross_corr_image = jnp.where(shift_search_area > 1e-3, cross_corr_image, -jnp.inf)
+
     max_idx_raveled = jnp.argmax(cross_corr_image)
     max_idx = jnp.unravel_index(max_idx_raveled, cross_corr_image.shape)
 

@@ -102,10 +102,16 @@ class DatasetPreprocessor(eqx.Module):
             images, image_config.shape
         )
 
-        # Pad whitening filter
+        # Pad whitening filter. The filter lives in Fourier space, so its real-space
+        # kernel is centred in the box, not corner-origin: it has to be zero-padded in
+        # the centred convention. Padding `jnp.fft.ifftn(whitening_filter)` directly
+        # tears the corner-wrapped kernel apart and comes back as the filter times a
+        # `(-1)^(x+y)` checkerboard. This matches `_downsample_images`, which crops the
+        # filter fftshifted for the same reason.
         if whitening_filter is not None:
+            whitening_kernel = jnp.fft.fftshift(jnp.fft.ifftn(whitening_filter))
             whitening_filter = jnp.fft.fftn(
-                cxim.pad_to_shape(jnp.fft.ifftn(whitening_filter), image_config.shape)
+                jnp.fft.ifftshift(cxim.pad_to_shape(whitening_kernel, image_config.shape))
             ).real
 
         # Compute CTFs with padded shape
@@ -152,7 +158,7 @@ class DatasetPreprocessor(eqx.Module):
         images_fft = jnp.fft.fftn(images, axes=(-2, -1))
 
         # Remove DC component
-        # images_fft = images_fft.at[:, 0, 0].set(0.0)
+        images_fft = images_fft.at[:, 0, 0].set(0.0)
 
         # if whitening_filter is not None:
         # import matplotlib.pyplot as plt
@@ -235,8 +241,8 @@ def _get_corner_mask_nopad(
 
     corner_mask = cxim.CircularCosineMask(
         coordinate_grid,
-        radius=original_shape[0] // 2,
-        rolloff_width=1.0,
+        radius=original_shape[0] * 0.45,
+        rolloff_width=original_shape[0] * 0.05,
     ).get()
 
     pad_mask = cxim.Rectangular2DCosineMask(
@@ -316,6 +322,8 @@ def _compute_whitening_filter(
 
     # import matplotlib.pyplot as plt
     # plt.imshow(whitening_mask)
+    # plt.colorbar()
+    # plt.show()
 
     n_images = len(relion_dataset)
     n_mask_pixels = jnp.sum(whitening_mask)
@@ -347,7 +355,7 @@ def _compute_whitening_filter(
         0.0,
         jax.lax.rsqrt(noise_psd_est),
     )
-    whitening_filter = whitening_filter.at[0, 0].set(0.0)
+    # whitening_filter = whitening_filter.at[0, 0].set(0.0)
 
     return whitening_filter
 
