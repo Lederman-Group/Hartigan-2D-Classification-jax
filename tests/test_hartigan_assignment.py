@@ -34,12 +34,13 @@ from hartigan_2dclass._2dclass_util._grid_search import (
     HartiganHierarchicalSE3Search,
 )
 from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
+from hartigan_2dclass.operators import FourierMask
 
 
 BOX = 64
 N_IMAGES = 40
 N_CLASSES = 3
-ROTATION_OPTIONS = dict(order=1, mode="wrap", cval=0.0)
+ROTATION_OPTIONS = dict(order=0, mode="constant", cval=0.0)
 
 # Relative error tolerated between incremental and from-scratch results. In
 # float32 a sum of ~N terms carries ~1e-6 relative error, so this is generous;
@@ -72,9 +73,10 @@ def _random_problem(key, shift_scale):
     """Random Fourier-space images, CTFs, poses and cluster assignments."""
     k_im, k_ph, k_ctf, k_ang, k_sh, k_as = jr.split(key, 6)
     images = (
-        jr.normal(k_im, (N_IMAGES, BOX, BOX)) + 1j * jr.normal(k_ph, (N_IMAGES, BOX, BOX))
+        jr.normal(k_im, (N_IMAGES, BOX, BOX // 2 + 1))
+        + 1j * jr.normal(k_ph, (N_IMAGES, BOX, BOX // 2 + 1))
     ).astype(jnp.complex64)
-    ctfs = (0.5 + jr.uniform(k_ctf, (N_IMAGES, BOX, BOX))).astype(jnp.float32)
+    ctfs = (0.5 + jr.uniform(k_ctf, (N_IMAGES, BOX, BOX // 2 + 1))).astype(jnp.float32)
     angles = jr.uniform(k_ang, (N_IMAGES,), minval=0.0, maxval=360.0)
     shifts = jr.uniform(k_sh, (N_IMAGES, 2), minval=-shift_scale, maxval=shift_scale)
     assignments = jr.randint(k_as, (N_IMAGES,), 0, N_CLASSES)
@@ -111,8 +113,8 @@ def _rel_err(actual, reference):
 
 def _empty_average():
     return Class2DAverage(
-        lhs=jnp.zeros((N_CLASSES, BOX, BOX), jnp.complex64),
-        rhs=jnp.zeros((N_CLASSES, BOX, BOX), jnp.complex64),
+        lhs=jnp.zeros((N_CLASSES, BOX, BOX // 2 + 1), jnp.complex64),
+        rhs=jnp.zeros((N_CLASSES, BOX, BOX // 2 + 1), jnp.complex64),
     )
 
 
@@ -245,6 +247,13 @@ def test_online_assignment_output_is_self_consistent(image_config, mask):
     own final assignments — otherwise later iterations score against stale/garbled
     templates.
     """
+    coordinate_grid = image_config.get_coordinate_grid(physical=False)
+    mask_array = cxim.CircularCosineMask(
+        coordinate_grid, radius=BOX * 0.5, rolloff_width=1.0
+    ).get()
+
+    mask = FourierMask(array=mask_array)
+
     images, ctfs, angles, shifts, assignments = _random_problem(jr.key(7), 2.0)
     data = Class2DData(images_fft=images, ctfs=ctfs, image_config=image_config, mask=mask)
     carry = Class2DCarry(
