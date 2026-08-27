@@ -2,15 +2,12 @@ import cryojax.ndimage as cxim
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
-import seaborn as sns
 from matplotlib import rcParams
 
 
 color1 = "#1f77b4"
 color2 = "#fe6100"
 
-sns.set_context("paper")
-sns.set_style("white")
 
 rcParams["font.family"] = "sans-serif"
 # set font size
@@ -36,7 +33,9 @@ def plot_class_averages(
     class_averages_as_array = class_averages_as_array.copy()
 
     if is_fft:
-        class_averages_as_array = cxim.ifftn(class_averages_as_array, axes=(-2, -1)).real
+        class_averages_as_array = jnp.fft.irfftn(
+            class_averages_as_array, axes=(-2, -1)
+        ).real
 
     if padding_factor > 1.0:
         original_shape = (

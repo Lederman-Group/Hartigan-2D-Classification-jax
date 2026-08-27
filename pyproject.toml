@@ -21,11 +21,12 @@ dependencies = [
   "tqdm",
   "jaxtyping",
   "equinox",
-  "cryojax",
-  "cryospax",
+  "cryojax==0.6.0rc1",
+  "cryospax==0.2.1",
   "pydantic",
   "PyYAML",
-  "lineax"
+  "lineax",
+  "matplotlib",
 ]
 
 [project.optional-dependencies]

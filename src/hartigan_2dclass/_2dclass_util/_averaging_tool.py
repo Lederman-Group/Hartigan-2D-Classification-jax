@@ -169,7 +169,7 @@ def _adj_rotate_and_translate_image(
     rotation_options: dict[str, Any],
 ) -> Complex[Array, "y_dim x_dim"]:
     frequency_grid = image_config.get_frequency_grid(
-        physical=False, padding=False, full=True
+        physical=False, padding=False, full=False
     )
 
     shift_op = PhaseShiftFFT(
@@ -215,8 +215,11 @@ def _adj_rotate_image(
     rotation_options: dict[str, Any],
 ) -> Complex[Array, "y_dim x_dim"]:
     frequency_grid = image_config.get_frequency_grid(
-        physical=False, padding=False, full=True
+        physical=False, padding=False, full=False
     )
+    # `_adj_rotate_image` is only used for CTF^2, which is defined directly in
+    # Fourier space and carries no fftshift modulation -- see
+    # `RotateFFT.applies_fftshift_phase`.
     rotation_op = RotateFFT(
         angle,
         frequency_grid,
@@ -224,6 +227,7 @@ def _adj_rotate_image(
         mode=rotation_options["mode"],
         order=rotation_options["order"],
         cval=rotation_options["cval"],
+        applies_fftshift_phase=False,
     )
     transf_image = rotation_op.adj_mv(image_fft)
 
@@ -298,7 +302,7 @@ def _compute_image_com(
     image_fft: Complex[Array, "y_dim x_dim"],
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
 ) -> Float[Array, "2"]:
-    image = cxim.ifftn(image_fft)
+    image = jnp.fft.irfftn(image_fft)
     weights = jnp.abs(image)
     weights_mask = jnp.where(weights < 0.2 * weights.max(), 0.0, 1.0)
     weights = weights * weights_mask
@@ -318,6 +322,9 @@ def _compute_class_averages(
     lp_filter: LowpassFilter | None,
 ) -> Complex[Array, "y_dim x_dim"]:
     class_average_array = safe_divide(class_average.rhs, class_average.lhs)
+    class_average_array = cxim.enforce_rfftn_self_conjugates(
+        class_average_array, shape=class_average_array.shape, mode="real"
+    )
     if lp_filter is not None:
         class_average_array = lp_filter(class_average_array)
     if mask is not None:

@@ -7,7 +7,6 @@ these tests pin down is the part that is new: that each image is gathered agains
 the right class average, and that batching over images does not change the result.
 """
 
-import cryojax.ndimage as cxim
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
@@ -28,7 +27,7 @@ from hartigan_2dclass.operators import FourierMask, RotateFFT
 BOX = 48
 N_IMAGES = 12
 N_CLASSES = 3
-ROTATION_OPTIONS = dict(order=1, mode="wrap", cval=0.0)
+ROTATION_OPTIONS = dict(order=0, mode="constant", cval=0.0)
 
 
 @pytest.fixture
@@ -71,8 +70,8 @@ def _blob_template(key) -> jnp.ndarray:
 def _class_averages_from_templates(templates) -> Class2DAverage:
     """Wrap templates as a `Class2DAverage` whose `rhs / lhs` is the template."""
     return Class2DAverage(
-        lhs=jnp.ones((templates.shape[0], BOX, BOX), dtype=complex),
-        rhs=cxim.fftn(templates, axes=(-2, -1)).astype(complex),
+        lhs=jnp.ones((templates.shape[0], BOX, BOX // 2 + 1), dtype=complex),
+        rhs=jnp.fft.rfftn(templates, axes=(-2, -1)).astype(complex),
     )
 
 
@@ -85,9 +84,10 @@ def test_matches_the_full_search_at_the_assigned_class(image_config, mask, grid_
     """
     k_im, k_ctf, k_tmpl, k_as = jr.split(jr.key(0), 4)
     images_fft = (
-        jr.normal(k_im, (N_IMAGES, BOX, BOX)) + 1j * jr.normal(k_im, (N_IMAGES, BOX, BOX))
+        jr.normal(k_im, (N_IMAGES, BOX, BOX // 2 + 1))
+        + 1j * jr.normal(k_im, (N_IMAGES, BOX, BOX // 2 + 1))
     ).astype(complex)
-    ctfs = 0.5 + jr.uniform(k_ctf, (N_IMAGES, BOX, BOX))
+    ctfs = 0.5 + jr.uniform(k_ctf, (N_IMAGES, BOX, BOX // 2 + 1))
     templates = jnp.stack(
         [_blob_template(k) for k in jr.split(k_tmpl, N_CLASSES)], axis=0
     )
@@ -136,7 +136,7 @@ def test_recovers_a_known_rotation(image_config, mask, grid_search):
     # Build each image the way the loss expects to find it: the assigned class
     # average, rotated, with a flat CTF and no shift.
     frequency_grid = image_config.get_frequency_grid(
-        physical=False, full=True, padding=False
+        physical=False, full=False, padding=False
     )
     images_fft = jnp.stack(
         [
@@ -147,7 +147,7 @@ def test_recovers_a_known_rotation(image_config, mask, grid_search):
         ],
         axis=0,
     )
-    ctfs = jnp.ones((N_IMAGES, BOX, BOX))
+    ctfs = jnp.ones((N_IMAGES, BOX, BOX // 2 + 1))
 
     _, angles, _ = _align_batch_to_assigned_classes(
         images_fft,
@@ -172,9 +172,10 @@ def test_unassigned_images_do_not_wrap_to_the_last_class(image_config, mask, gri
     """A -1 assignment is clamped, not silently read as class `n_classes - 1`."""
     k_im, k_tmpl = jr.split(jr.key(2))
     images_fft = (
-        jr.normal(k_im, (2, BOX, BOX)) + 1j * jr.normal(k_im, (2, BOX, BOX))
+        jr.normal(k_im, (2, BOX, BOX // 2 + 1))
+        + 1j * jr.normal(k_im, (2, BOX, BOX // 2 + 1))
     ).astype(complex)
-    ctfs = jnp.ones((2, BOX, BOX))
+    ctfs = jnp.ones((2, BOX, BOX // 2 + 1))
     templates = jnp.stack(
         [_blob_template(k) for k in jr.split(k_tmpl, N_CLASSES)], axis=0
     )

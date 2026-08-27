@@ -58,7 +58,7 @@ def _compute_residual_sum_squared(
     """
 
     frequency_grid = data["image_config"].get_frequency_grid(
-        physical=False, full=True, padding=False
+        physical=False, full=False, padding=False
     )
     rotation_op = RotateFFT(
         carry["angles"], frequency_grid, class_averages.dtype, **rotation_options

@@ -46,8 +46,8 @@ DEFAULT_COMPUTE_OPTIONS = dict(
     n_angles_in_parallel=6,
 )
 ROTATION_OPTIONS = dict(
-    order=1,
-    mode="wrap",
+    order=0,
+    mode="constant",
     cval=0.0,
 )
 
@@ -181,7 +181,9 @@ class Class2DToolbox(eqx.Module):
         Defaults to `arange(n_images)`, which is only correct when `data` was
         extracted for the whole dataset in order.
         """
-        frequency_grid = data["image_config"].get_frequency_grid(physical=True, full=True)
+        frequency_grid = data["image_config"].get_frequency_grid(
+            physical=True, full=False
+        )
         lp_filter = LowpassFilter(
             frequency_grid,
             frequency_cutoff=frequency_cutoff_in_A,  # resolution cutoff
