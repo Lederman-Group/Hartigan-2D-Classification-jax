@@ -121,7 +121,7 @@ class Lloyd2DClass(eqx.Module):
             # mask=class2d_data["mask"],
         )
 
-        class_averages = jnp.fft.ifftn(class_averages_fft, axes=(-2, -1)).real
+        class_averages = jnp.fft.irfftn(class_averages_fft, axes=(-2, -1)).real
 
         if diagnostic_output_dir is not None:
             plot_class_averages(

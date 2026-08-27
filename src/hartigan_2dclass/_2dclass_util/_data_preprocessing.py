@@ -109,8 +109,8 @@ class DatasetPreprocessor(eqx.Module):
         # `(-1)^(x+y)` checkerboard. This matches `_downsample_images`, which crops the
         # filter fftshifted for the same reason.
         if whitening_filter is not None:
-            whitening_kernel = jnp.fft.fftshift(jnp.fft.ifftn(whitening_filter))
-            whitening_filter = jnp.fft.fftn(
+            whitening_kernel = jnp.fft.fftshift(jnp.fft.irfftn(whitening_filter))
+            whitening_filter = jnp.fft.rfftn(
                 jnp.fft.ifftshift(cxim.pad_to_shape(whitening_kernel, image_config.shape))
             ).real
 
@@ -133,9 +133,11 @@ class DatasetPreprocessor(eqx.Module):
 
         # Whiten images and CTF, and apply Gaussian Normalization to the images
         if whitening_filter is not None:
-            images_fft = jnp.fft.fftn(images, axes=(-2, -1)) * whitening_filter[None, ...]
+            images_fft = (
+                jnp.fft.rfftn(images, axes=(-2, -1)) * whitening_filter[None, ...]
+            )
             images = _normalize_image_stack(
-                jnp.fft.ifftn(images_fft, axes=(-2, -1)),
+                jnp.fft.irfftn(images_fft, axes=(-2, -1)),
                 image_config,
                 original_shape,
             )
@@ -155,7 +157,7 @@ class DatasetPreprocessor(eqx.Module):
             images = images * mask_windowing.get()[None, ...]
 
         # Compute Fourier transforms
-        images_fft = jnp.fft.fftn(images, axes=(-2, -1))
+        images_fft = jnp.fft.rfftn(images, axes=(-2, -1))
 
         # Remove DC component
         images_fft = images_fft.at[:, 0, 0].set(0.0)
@@ -196,7 +198,7 @@ class DatasetPreprocessor(eqx.Module):
                 rolloff_width=self.mask_rolloff_width,
             ).get()
         )
-        images_fft = jnp.fft.fftn(images, axes=(-2, -1))
+        images_fft = jnp.fft.rfftn(images, axes=(-2, -1))
 
         return Class2DData(
             images_fft=images_fft,
@@ -330,7 +332,8 @@ def _compute_whitening_filter(
 
     # compute for one image to check the shape
     mean_est = 0.0
-    noise_psd_est = jnp.zeros(image_config.shape)
+    dim = image_config.shape[0]
+    noise_psd_est = jnp.zeros((dim, dim // 2 + 1))
     # batch_pad_to_shape = jax.vmap(cxim.pad_to_shape, in_axes=(0, None))
 
     for i in tqdm(
@@ -344,7 +347,7 @@ def _compute_whitening_filter(
         images = images * whitening_mask[None, ...]
         mean_est += images.sum()
         noise_psd_est += jnp.sum(
-            jnp.abs(jnp.fft.fftn(images, axes=(-2, -1))) ** 2, axis=0
+            jnp.abs(jnp.fft.rfftn(images, axes=(-2, -1))) ** 2, axis=0
         )
 
     mean_est /= n_images * n_mask_pixels
@@ -355,7 +358,8 @@ def _compute_whitening_filter(
         0.0,
         jax.lax.rsqrt(noise_psd_est),
     )
-    # whitening_filter = whitening_filter.at[0, 0].set(0.0)
+    whitening_filter = whitening_filter.at[0, 0].set(0.0)
+    # whitening_filter = cxim.convert_fftn_to_rfftn(whitening_filter, mode="real")
 
     return whitening_filter
 
@@ -416,7 +420,7 @@ def _downsample_images(
 def _compute_ctf_batch(
     transfer_theory: ContrastTransferTheory, image_config: BasicImageConfig
 ) -> Float[Array, "y_dim x_dim"]:
-    frequency_grid = image_config.get_frequency_grid(physical=True, full=True)
+    frequency_grid = image_config.get_frequency_grid(physical=True, full=False)
 
     return transfer_theory.ctf(
         frequency_grid,

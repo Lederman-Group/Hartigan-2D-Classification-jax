@@ -59,7 +59,7 @@ def _add_or_remove_sample_from_class_average(
     class_avg_tmp = Class2DAverage(
         lhs=class_averages.lhs[class_idx], rhs=class_averages.rhs[class_idx]
     )
-    frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+    frequency_grid = image_config.get_frequency_grid(physical=False, full=False)
 
     shift_op = PhaseShiftFFT(shift, frequency_grid / image_config.pixel_size)
     rotation_op_complex = RotateFFT(

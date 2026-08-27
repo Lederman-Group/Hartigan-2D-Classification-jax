@@ -53,7 +53,7 @@ def _remove_sample_from_class_average(
     image_config: BasicImageConfig,
     rotation_options: dict[str, Any],
 ) -> Class2DAverage:
-    frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+    frequency_grid = image_config.get_frequency_grid(physical=False, full=False)
 
     shift_op = PhaseShiftFFT(shift, frequency_grid / image_config.pixel_size)
     rotation_op_complex = RotateFFT(

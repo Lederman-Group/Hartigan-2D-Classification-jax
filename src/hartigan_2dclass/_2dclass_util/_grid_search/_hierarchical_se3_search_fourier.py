@@ -287,7 +287,7 @@ def _compute_hartigan_loss_marg_over_angles_and_shifts(
     mask: FourierMask,
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
     frequency_grid = image_config.get_frequency_grid(
-        physical=False, full=True, padding=False
+        physical=False, full=False, padding=False
     )
     rotation_op_complex = RotateFFT(
         angle, frequency_grid, class_average.rhs.dtype, **rotation_options
@@ -345,7 +345,7 @@ def _compute_lloyd_loss_marg_over_angles_and_shifts(
     mask: FourierMask,
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
     frequency_grid = image_config.get_frequency_grid(
-        physical=False, full=True, padding=False
+        physical=False, full=False, padding=False
     )
     rotation_op = RotateFFT(
         angle, frequency_grid, class_average.rhs.dtype, **rotation_options
@@ -380,7 +380,7 @@ def _estimate_optimal_shift_through_crosscorr(
     image_config: BasicImageConfig,
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
     cross_corr_image = jnp.abs(
-        jnp.fft.ifftn(target_image_fft * template_image_fft.conj())
+        jnp.fft.irfftn(target_image_fft * template_image_fft.conj())
     )
     cross_corr_image = jnp.fft.fftshift(cross_corr_image)
 

@@ -23,7 +23,7 @@ class FourierMask(AbstractMask, strict=True):
 
     @override
     def __call__(self, x: Complex[Array, "y_dim x_dim"]) -> Complex[Array, "y_dim x_dim"]:
-        return jnp.fft.fftn(jnp.fft.ifftn(x) * self.array)
+        return jnp.fft.rfftn(jnp.fft.irfftn(x) * self.array)
 
 
 class RealMask(AbstractMask, strict=True):

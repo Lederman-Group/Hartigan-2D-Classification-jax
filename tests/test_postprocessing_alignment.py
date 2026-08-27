@@ -71,7 +71,7 @@ def _class_averages_from_templates(templates) -> Class2DAverage:
     """Wrap templates as a `Class2DAverage` whose `rhs / lhs` is the template."""
     return Class2DAverage(
         lhs=jnp.ones((templates.shape[0], BOX, BOX), dtype=complex),
-        rhs=jnp.fft.fftn(templates, axes=(-2, -1)).astype(complex),
+        rhs=jnp.fft.rfftn(templates, axes=(-2, -1)).astype(complex),
     )
 
 
@@ -135,7 +135,7 @@ def test_recovers_a_known_rotation(image_config, mask, grid_search):
     # Build each image the way the loss expects to find it: the assigned class
     # average, rotated, with a flat CTF and no shift.
     frequency_grid = image_config.get_frequency_grid(
-        physical=False, full=True, padding=False
+        physical=False, full=False, padding=False
     )
     images_fft = jnp.stack(
         [

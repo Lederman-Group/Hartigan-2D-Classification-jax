@@ -36,7 +36,7 @@ def plot_class_averages(
     class_averages_as_array = class_averages_as_array.copy()
 
     if is_fft:
-        class_averages_as_array = jnp.fft.ifftn(
+        class_averages_as_array = jnp.fft.irfftn(
             class_averages_as_array, axes=(-2, -1)
         ).real
 

@@ -46,7 +46,7 @@ class RotateFFT(AbstractRotate, strict=True):
         *,
         pixel_size: FloatLike = 1.0,
         order: Literal[0, 1] = 0,
-        mode: Literal["constant", "nearest", "wrap", "reflect", "mirror"] = "wrap",
+        mode: Literal["constant", "nearest", "wrap", "reflect", "mirror"] = "constant",
         cval: float | complex = 0.0,
         applies_fftshift_phase: bool = True,
     ):
@@ -63,7 +63,7 @@ class RotateFFT(AbstractRotate, strict=True):
         - `cval`: The constant value to use when `mode` is 'fill'.
             See [`cryojax.ndimage.map_coordinates`] for details.
         - `applies_fftshift_phase`: Whether the input carries the `(-1)^(kx+ky)`
-            modulation of `jnp.fft.fftn` applied to a real-space array whose
+            modulation of `jnp.fft.rfftn` applied to a real-space array whose
             content is centred in the box. This is the case for `images_fft` and
             for class averages, and the modulation must be divided out before
             interpolating (and put back afterwards), otherwise the interpolation
@@ -125,39 +125,34 @@ def _rotate_fft_image(
     cval: float | complex,
     applies_fftshift_phase: bool = True,
 ) -> Complex[Array, "y_dim x_dim"]:
-    shift_axes = (0, 1)
+    shift_axes = (0,)
+    dim = fft_image.shape[0]
 
-    # Shift images and grid so that zero is in center. The `(-1)^(kx+ky)` phase
-    # converts `jnp.fft.fftn(x)` into `jnp.fft.fftn(jnp.fft.ifftshift(x))`, i.e.
-    # it moves the real-space origin to the centre of the box so that the
-    # interpolated quantity is smooth in `k`. Quantities that live in Fourier
-    # space to begin with (CTFs, filters) are already smooth and must not be
-    # modulated -- see `applies_fftshift_phase`.
     if applies_fftshift_phase:
-        fftshift_phase = cxim.make_fftshift_phase(
-            fft_image.shape, axes=shift_axes, outputs_rfft=False
-        )
+        fftshift_phase = cxim.make_fftshift_phase((dim, dim), outputs_rfft=True)
     else:
-        fftshift_phase = jnp.ones((), dtype=fft_image.dtype)
+        fftshift_phase = jnp.ones(shape=fft_image.shape, dtype=fft_image.dtype)
+
     fourier_image_c = jnp.fft.fftshift(fft_image * fftshift_phase, axes=shift_axes)
     frequency_grid_c = jnp.fft.fftshift(frequency_grid, axes=shift_axes)
 
-    # Rotate the grid
-    rotation_matrix = _get_rotation_matrix(rotation_angle)
-    rotated_grid = frequency_grid_c @ rotation_matrix
+    rotated_grid = frequency_grid_c @ _get_rotation_matrix(rotation_angle)
 
-    # Interpolate at new coordinates
+    # rfftn stores only f_x >= 0; reflect the rest through the origin
+    needs_conj = rotated_grid[..., 0] < 0
+    rotated_grid = jnp.where(needs_conj[..., None], -rotated_grid, rotated_grid)
+
     logical_grid = _frequencies_to_indices(rotated_grid)
     k_x, k_y = jnp.transpose(logical_grid, axes=[2, 0, 1])
-    # rotated_image_c = map_coordinates(
-    #     fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
-    # )
     rotated_image = map_coordinates(
         fourier_image_c, (k_y, k_x), order=order, mode=mode, cval=cval
     )
-    # Shift back and return
-    rotated_image = jnp.fft.ifftshift(rotated_image, axes=shift_axes)
+    rotated_image = jnp.where(needs_conj, jnp.conj(rotated_image), rotated_image)
 
+    rotated_image = jnp.fft.ifftshift(rotated_image, axes=shift_axes)
+    rotated_image = cxim.enforce_rfftn_self_conjugates(
+        rotated_image, (dim, dim), includes_dc=True, mode="real"
+    )
     return rotated_image * fftshift_phase
 
 
@@ -168,5 +163,13 @@ def _get_rotation_matrix(angle):
 
 
 def _frequencies_to_indices(freqs):
+    """Fractional indices into an `rfftn` array, fftshifted along axis 0 only.
+
+    `freqs[..., 0]` is the x frequency on the reduced `rfftfreq` axis (stored
+    from 0 upward, never shifted); `freqs[..., 1]` the y frequency on the full
+    `fftfreq` axis (fftshifted, so -1/2 sits at index 0).
+    """
     dim = freqs.shape[0]
-    return dim * freqs + dim // 2
+    k_x = dim * freqs[..., 0]
+    k_y = dim * freqs[..., 1] + dim // 2
+    return jnp.stack([k_x, k_y], axis=-1)
