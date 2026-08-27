@@ -50,7 +50,26 @@ class Class2DCarry(TypedDict):
 
 
 class Class2DData(TypedDict):
+    """The image data a 2D classification run operates on.
+
+    `is_precomputed` says whether `images_fft`/`ctfs` hold the raw data or the
+    per-image adjoint contributions to a class average, evaluated at some carry's
+    poses (see `Class2DAveraging.precompute`):
+
+    | field        | `is_precomputed=False` | `is_precomputed=True`                    |
+    |--------------|------------------------|------------------------------------------|
+    | `images_fft` | the images             | adjoint rot+shift of `ctfs * images_fft` |
+    | `ctfs`       | the CTFs               | adjoint rot of `|ctfs|^2`                |
+
+    Shapes and dtypes are the same either way, which is why the transformed
+    quantities reuse these fields instead of adding new ones. Precomputed data is
+    only valid for the poses it was built from: every consumer of it is
+    responsible for rebuilding (or locally updating) it when `angles`/`shifts`
+    change.
+    """
+
     images_fft: Complex[Array, "n_images y_dim x_dim"]
     ctfs: Float[Array, "n_images y_dim x_dim"]
     image_config: BasicImageConfig
     mask: FourierMask
+    is_precomputed: bool

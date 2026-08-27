@@ -171,6 +171,7 @@ class DatasetPreprocessor(eqx.Module):
             ctfs=ctfs,
             image_config=image_config,
             mask=mask_class2d,
+            is_precomputed=False,
         )
 
     def extract_raw_data(
@@ -205,6 +206,7 @@ class DatasetPreprocessor(eqx.Module):
             ctfs=ctfs,
             image_config=image_config,
             mask=mask_class2d,
+            is_precomputed=False,
         )
 
 

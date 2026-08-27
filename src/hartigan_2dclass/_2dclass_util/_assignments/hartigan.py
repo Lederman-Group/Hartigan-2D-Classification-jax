@@ -10,6 +10,11 @@ from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
+from .._averaging_tool import (
+    _adj_rotate_and_translate_image,
+    _adj_rotate_image,
+    Class2DAveraging,
+)
 from .._grid_search import HartiganHierarchicalSE3Search
 
 
@@ -25,7 +30,7 @@ class HartiganClassAssignment(eqx.Module):  # BaseClassAssignment):
         data: Class2DData,
         carry: Class2DCarry,
         rotation_options: dict[str, Any],
-        averaging_tool,
+        averaging_tool: Class2DAveraging,
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
@@ -42,6 +47,7 @@ class HartiganClassAssignment(eqx.Module):  # BaseClassAssignment):
             n_classes_in_parallel=n_classes_in_parallel,
             n_angles_in_parallel=n_angles_in_parallel,
             averaging_tool=averaging_tool,
+            n_images_in_parallel=n_images_in_parallel,
         )
 
 
@@ -163,9 +169,36 @@ def _compute_online_hartigan_assignments(
     rotation_options: dict[str, Any],
     n_classes_in_parallel: int,
     n_angles_in_parallel: int,
-    averaging_tool,
+    averaging_tool: Class2DAveraging,
+    n_images_in_parallel: int = 100,
 ) -> Class2DCarry:
-    def body_fn(idx, carry: Class2DCarry) -> Class2DCarry:
+    # Per-image contributions to the class averages, at the poses in the carry.
+    # `update_class` sums these; precomputing them here means the two calls per
+    # image below cost two masked sums instead of re-running the adjoint
+    # transforms over every image. Only the row of the image being moved goes
+    # stale each step, and it is rewritten in place at its new pose.
+    precomputed = averaging_tool.precompute(
+        class2d_data,
+        class2d_carry,
+        rotation_options,
+        n_images_in_parallel=n_images_in_parallel,
+    )
+
+    def precomputed_view(adj_images, adj_ctfs2) -> Class2DData:
+        return Class2DData(
+            images_fft=adj_images,
+            ctfs=adj_ctfs2,
+            image_config=class2d_data["image_config"],
+            mask=class2d_data["mask"],
+            is_precomputed=True,
+        )
+
+    def body_fn(idx, loop_carry) -> tuple:
+        # Only the adjoint arrays are threaded, not the whole `Class2DData`:
+        # `is_precomputed` has to stay a Python bool for the static branch in the
+        # averaging tool, and a bool leaf in a `lax` carry would be traced.
+        carry, adj_images, adj_ctfs2 = loop_carry
+
         class_idxs = jnp.arange(n_classes)
         old_assignment = carry["assignments"][idx]
         # some assignments are -1 (unassigned, e.g. a fresh minibatch image)
@@ -175,6 +208,10 @@ def _compute_online_hartigan_assignments(
         #    its old class from scratch (averaging_tool.update_class). Recomputing
         #    the sum over the remaining members avoids the float32 cancellation an
         #    incremental subtraction suffers. Skipped when the sample had no class.
+        #    Image `idx`'s cached row is still at its old pose here, which is
+        #    correct -- the pose has not changed yet, and it is masked out of the
+        #    sum either way.
+        avg_data = precomputed_view(adj_images, adj_ctfs2)
         carry["assignments"] = carry["assignments"].at[idx].set(-1)
         carry["class_populations"] = jax.lax.cond(
             has_assignment,
@@ -185,11 +222,11 @@ def _compute_online_hartigan_assignments(
         carry = jax.lax.cond(
             has_assignment,
             lambda c: averaging_tool.update_class(
-                class2d_data,
+                avg_data,
                 c,
                 old_assignment,
                 rotation_options,
-                n_images_in_parallel=100,
+                n_images_in_parallel=n_images_in_parallel,
             ),
             lambda c: c,
             carry,
@@ -225,25 +262,48 @@ def _compute_online_hartigan_assignments(
         new_shift = opt_shifts[new_assignment]
 
         # 3) Assign the sample to its new cluster at the grid-search pose, then
-        #    locally recompute only that class (now including this sample).
+        #    locally recompute only that class (now including this sample). The
+        #    sample's cached contribution has to be rebuilt at the new pose first;
+        #    this is the one adjoint transform per step the precomputation costs.
+        #    Note it is rebuilt from the *raw* image and CTF, not derived from the
+        #    row's previous value, so nothing accumulates over the sweep.
         carry["assignments"] = carry["assignments"].at[idx].set(new_assignment)
         carry["angles"] = carry["angles"].at[idx].set(new_angle)
         carry["shifts"] = carry["shifts"].at[idx].set(new_shift)
         carry["class_populations"] = carry["class_populations"].at[new_assignment].add(1)
+
+        adj_images = adj_images.at[idx].set(
+            _adj_rotate_and_translate_image(
+                class2d_data["ctfs"][idx] * class2d_data["images_fft"][idx],
+                new_angle,
+                new_shift,
+                class2d_data["image_config"],
+                rotation_options,
+            )
+        )
+        adj_ctfs2 = adj_ctfs2.at[idx].set(
+            _adj_rotate_image(
+                jnp.abs(class2d_data["ctfs"][idx]) ** 2,
+                new_angle,
+                class2d_data["image_config"],
+                rotation_options,
+            )
+        )
+
         carry = averaging_tool.update_class(
-            class2d_data,
+            precomputed_view(adj_images, adj_ctfs2),
             carry,
             new_assignment,
             rotation_options,
-            n_images_in_parallel=100,
+            n_images_in_parallel=n_images_in_parallel,
         )
 
-        return carry
+        return carry, adj_images, adj_ctfs2
 
-    new_carry = jax.lax.fori_loop(
+    new_carry, _, _ = jax.lax.fori_loop(
         lower=0,
         upper=class2d_data["images_fft"].shape[0],
         body_fun=body_fn,
-        init_val=class2d_carry,
+        init_val=(class2d_carry, precomputed["images_fft"], precomputed["ctfs"]),
     )
     return new_carry

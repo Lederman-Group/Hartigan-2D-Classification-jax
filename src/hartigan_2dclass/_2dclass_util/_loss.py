@@ -16,6 +16,7 @@ DATA_VMAP_AXES = dict(
     ctfs=0,
     image_config=None,
     mask=None,
+    is_precomputed=None,
 )
 
 CARRY_VMAP_AXES = dict(

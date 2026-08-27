@@ -192,7 +192,13 @@ def test_incremental_move_matches_scratch(image_config, shift_scale):
 def test_uncentered_averaging_matches_scratch(image_config, mask):
     """Class2DAveraging with centers_rhs=False equals the plain from-scratch sum."""
     images, ctfs, angles, shifts, assignments = _random_problem(jr.key(3), 3.0)
-    data = Class2DData(images_fft=images, ctfs=ctfs, image_config=image_config, mask=mask)
+    data = Class2DData(
+        images_fft=images,
+        ctfs=ctfs,
+        image_config=image_config,
+        mask=mask,
+        is_precomputed=False,
+    )
     carry = Class2DCarry(
         data_indices=jnp.arange(N_IMAGES),
         assignments=assignments,
@@ -218,7 +224,13 @@ def test_centered_average_is_decomposable(image_config, mask):
     incremental removal in online Hartigan would not cancel — this guards that.
     """
     images, ctfs, angles, shifts, assignments = _random_problem(jr.key(4), 3.0)
-    data = Class2DData(images_fft=images, ctfs=ctfs, image_config=image_config, mask=mask)
+    data = Class2DData(
+        images_fft=images,
+        ctfs=ctfs,
+        image_config=image_config,
+        mask=mask,
+        is_precomputed=False,
+    )
     carry = Class2DCarry(
         data_indices=jnp.arange(N_IMAGES),
         assignments=assignments,
@@ -255,7 +267,13 @@ def test_online_assignment_output_is_self_consistent(image_config, mask):
     mask = FourierMask(array=mask_array)
 
     images, ctfs, angles, shifts, assignments = _random_problem(jr.key(7), 2.0)
-    data = Class2DData(images_fft=images, ctfs=ctfs, image_config=image_config, mask=mask)
+    data = Class2DData(
+        images_fft=images,
+        ctfs=ctfs,
+        image_config=image_config,
+        mask=mask,
+        is_precomputed=False,
+    )
     carry = Class2DCarry(
         data_indices=jnp.arange(N_IMAGES),
         assignments=assignments,

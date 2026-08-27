@@ -46,28 +46,40 @@ class Class2DAveraging(eqx.Module):
         centers_rhs: bool = False,
         n_images_in_parallel: int = 1,
     ) -> Class2DCarry:
-        images_with_ctf = data["ctfs"] * data["images_fft"]
-        ctfs_squared = jnp.abs(data["ctfs"]) ** 2
+        if data["is_precomputed"]:
+            if centers_rhs:
+                raise ValueError(
+                    "`centers_rhs=True` needs the raw images: re-accumulating the rhs "
+                    "at the re-centred shifts means re-applying the adjoint transforms, "
+                    "which precomputed data has already baked in at the old shifts. "
+                    "Pass raw data (`is_precomputed=False`) to center."
+                )
+            adj_ctfs2 = data["ctfs"]
+            adj_images = data["images_fft"]
+        else:
+            images_with_ctf = data["ctfs"] * data["images_fft"]
+            ctfs_squared = jnp.abs(data["ctfs"]) ** 2
 
-        # lhs (sum of adjoint CTF^2) is shift-invariant, so accumulate it once.
-        adj_ctfs2 = _adj_rotate_image_batch(
-            ctfs_squared,
-            carry["angles"],
-            data["image_config"],
-            rotation_options=rotation_options,
-            n_images_in_parallel=n_images_in_parallel,
-        )
+            adj_ctfs2 = _adj_rotate_image_batch(
+                ctfs_squared,
+                carry["angles"],
+                data["image_config"],
+                rotation_options=rotation_options,
+                n_images_in_parallel=n_images_in_parallel,
+            )
+            adj_images = _adj_rotate_and_translate_image_batch(
+                images_with_ctf,
+                carry["angles"],
+                carry["shifts"],
+                data["image_config"],
+                rotation_options=rotation_options,
+                n_images_in_parallel=n_images_in_parallel,
+            )
+
+        # lhs (sum of adjoint CTF^2) is shift-invariant; the rhs depends on the
+        # per-particle shifts, so they are accumulated separately and only the rhs
+        # is redone when re-centering.
         lhs = _accumulate_per_class(adj_ctfs2, carry["assignments"], self.n_classes)
-
-        # rhs depends on the per-particle shifts, so accumulate it separately.
-        adj_images = _adj_rotate_and_translate_image_batch(
-            images_with_ctf,
-            carry["angles"],
-            carry["shifts"],
-            data["image_config"],
-            rotation_options=rotation_options,
-            n_images_in_parallel=n_images_in_parallel,
-        )
         rhs = _accumulate_per_class(adj_images, carry["assignments"], self.n_classes)
 
         shifts = carry["shifts"]
@@ -98,6 +110,51 @@ class Class2DAveraging(eqx.Module):
             class_populations=carry["class_populations"],
         )
 
+    def precompute(
+        self,
+        data: Class2DData,
+        carry: Class2DCarry,
+        rotation_options: dict[str, Any],
+        *,
+        n_images_in_parallel: int = 1,
+    ) -> Class2DData:
+        """Transform raw data into the per-image contributions to a class average.
+
+        Returns a `Class2DData` with `is_precomputed=True`, whose `images_fft` and
+        `ctfs` hold the adjoint-transformed quantities that :meth:`__call__` and
+        :meth:`update_class` would otherwise recompute on every call. The result
+        is tied to ``carry["angles"]``/``carry["shifts"]``: it is only valid while
+        those poses hold, and the caller is responsible for updating the rows whose
+        poses change (the online Hartigan sweep changes exactly one per step).
+
+        Already-precomputed data is returned unchanged.
+        """
+        if data["is_precomputed"]:
+            return data
+
+        adj_ctfs2 = _adj_rotate_image_batch(
+            jnp.abs(data["ctfs"]) ** 2,
+            carry["angles"],
+            data["image_config"],
+            rotation_options=rotation_options,
+            n_images_in_parallel=n_images_in_parallel,
+        )
+        adj_images = _adj_rotate_and_translate_image_batch(
+            data["ctfs"] * data["images_fft"],
+            carry["angles"],
+            carry["shifts"],
+            data["image_config"],
+            rotation_options=rotation_options,
+            n_images_in_parallel=n_images_in_parallel,
+        )
+        return Class2DData(
+            images_fft=adj_images,
+            ctfs=adj_ctfs2,
+            image_config=data["image_config"],
+            mask=data["mask"],
+            is_precomputed=True,
+        )
+
     def update_class(
         self,
         data: Class2DData,
@@ -115,28 +172,34 @@ class Class2DAveraging(eqx.Module):
         than a full :meth:`__call__` when only one class changed. No re-centering
         is applied (the poses in ``carry`` are used as-is).
 
-        Note: the per-class *sum* is local, but the adjoint transforms are still
-        computed over all images (dense batching). Updating several classes per
-        step therefore recomputes those adjoints each call.
+        Note: the per-class *sum* is local, but with raw ``data`` the adjoint
+        transforms are still computed over all images (dense batching), so calling
+        this once per image costs O(n_images^2) transforms. Pass precomputed data
+        (:meth:`precompute`) to skip them entirely -- the caller then owns keeping
+        those per-image contributions in sync with ``carry``'s poses.
         """
-        images_with_ctf = data["ctfs"] * data["images_fft"]
-        ctfs_squared = jnp.abs(data["ctfs"]) ** 2
+        if data["is_precomputed"]:
+            adj_ctfs2 = data["ctfs"]
+            adj_images = data["images_fft"]
+        else:
+            images_with_ctf = data["ctfs"] * data["images_fft"]
+            ctfs_squared = jnp.abs(data["ctfs"]) ** 2
 
-        adj_ctfs2 = _adj_rotate_image_batch(
-            ctfs_squared,
-            carry["angles"],
-            data["image_config"],
-            rotation_options=rotation_options,
-            n_images_in_parallel=n_images_in_parallel,
-        )
-        adj_images = _adj_rotate_and_translate_image_batch(
-            images_with_ctf,
-            carry["angles"],
-            carry["shifts"],
-            data["image_config"],
-            rotation_options=rotation_options,
-            n_images_in_parallel=n_images_in_parallel,
-        )
+            adj_ctfs2 = _adj_rotate_image_batch(
+                ctfs_squared,
+                carry["angles"],
+                data["image_config"],
+                rotation_options=rotation_options,
+                n_images_in_parallel=n_images_in_parallel,
+            )
+            adj_images = _adj_rotate_and_translate_image_batch(
+                images_with_ctf,
+                carry["angles"],
+                carry["shifts"],
+                data["image_config"],
+                rotation_options=rotation_options,
+                n_images_in_parallel=n_images_in_parallel,
+            )
 
         cluster_mask = (carry["assignments"] == class_idx)[:, None, None]
         lhs_c = jnp.sum(adj_ctfs2, axis=0, where=cluster_mask)
@@ -160,7 +223,6 @@ class Class2DAveraging(eqx.Module):
         )
 
 
-@eqx.filter_vmap(in_axes=(0, 0, 0, None, None))
 def _adj_rotate_and_translate_image(
     image_fft: Complex[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
@@ -190,6 +252,11 @@ def _adj_rotate_and_translate_image(
     return transf_image
 
 
+_adj_rotate_and_translate_image_vmapped = eqx.filter_vmap(
+    _adj_rotate_and_translate_image, in_axes=(0, 0, 0, None, None)
+)
+
+
 def _adj_rotate_and_translate_image_batch(
     images_fft: Complex[Array, "n_images y_dim x_dim"],
     angles: Float[Array, " n_images"],
@@ -199,7 +266,7 @@ def _adj_rotate_and_translate_image_batch(
     rotation_options: dict[str, Any],
 ) -> Complex[Array, "n_images y_dim x_dim"]:
     return filter_bmap(
-        lambda x: _adj_rotate_and_translate_image(
+        lambda x: _adj_rotate_and_translate_image_vmapped(
             x[0], x[1], x[2], image_config, rotation_options
         ),
         (images_fft, angles, shifts),
@@ -207,7 +274,6 @@ def _adj_rotate_and_translate_image_batch(
     )
 
 
-@eqx.filter_vmap(in_axes=(0, 0, None, None))
 def _adj_rotate_image(
     image_fft: Complex[Array, "y_dim x_dim"],
     angle: Float[Array, ""],
@@ -234,6 +300,9 @@ def _adj_rotate_image(
     return transf_image
 
 
+_adj_rotate_image_vmapped = eqx.filter_vmap(_adj_rotate_image, in_axes=(0, 0, None, None))
+
+
 def _adj_rotate_image_batch(
     images_fft: Complex[Array, "n_images y_dim x_dim"],
     angles: Float[Array, " n_images"],
@@ -242,7 +311,7 @@ def _adj_rotate_image_batch(
     rotation_options: dict[str, Any],
 ) -> Complex[Array, "n_images y_dim x_dim"]:
     return filter_bmap(
-        lambda x: _adj_rotate_image(x[0], x[1], image_config, rotation_options),
+        lambda x: _adj_rotate_image_vmapped(x[0], x[1], image_config, rotation_options),
         (images_fft, angles),
         batch_size=n_images_in_parallel,
     )
