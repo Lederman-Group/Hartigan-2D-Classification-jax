@@ -104,8 +104,8 @@ class DatasetPreprocessor(eqx.Module):
 
         # Pad whitening filter
         if whitening_filter is not None:
-            whitening_filter = cxim.fftn(
-                cxim.pad_to_shape(cxim.ifftn(whitening_filter), image_config.shape)
+            whitening_filter = jnp.fft.fftn(
+                cxim.pad_to_shape(jnp.fft.ifftn(whitening_filter), image_config.shape)
             ).real
 
         # Compute CTFs with padded shape
@@ -127,9 +127,9 @@ class DatasetPreprocessor(eqx.Module):
 
         # Whiten images and CTF, and apply Gaussian Normalization to the images
         if whitening_filter is not None:
-            images_fft = cxim.fftn(images, axes=(-2, -1)) * whitening_filter[None, ...]
+            images_fft = jnp.fft.fftn(images, axes=(-2, -1)) * whitening_filter[None, ...]
             images = _normalize_image_stack(
-                cxim.ifftn(images_fft, axes=(-2, -1)),
+                jnp.fft.ifftn(images_fft, axes=(-2, -1)),
                 image_config,
                 original_shape,
             )
@@ -149,10 +149,10 @@ class DatasetPreprocessor(eqx.Module):
             images = images * mask_windowing.get()[None, ...]
 
         # Compute Fourier transforms
-        images_fft = cxim.fftn(images, axes=(-2, -1))
+        images_fft = jnp.fft.fftn(images, axes=(-2, -1))
 
         # Remove DC component
-        images_fft = images_fft.at[:, 0, 0].set(0.0)
+        # images_fft = images_fft.at[:, 0, 0].set(0.0)
 
         # if whitening_filter is not None:
         # import matplotlib.pyplot as plt
@@ -190,7 +190,7 @@ class DatasetPreprocessor(eqx.Module):
                 rolloff_width=self.mask_rolloff_width,
             ).get()
         )
-        images_fft = cxim.fftn(images, axes=(-2, -1))
+        images_fft = jnp.fft.fftn(images, axes=(-2, -1))
 
         return Class2DData(
             images_fft=images_fft,
@@ -335,7 +335,9 @@ def _compute_whitening_filter(
         images = jnp.asarray(stack["images"])
         images = images * whitening_mask[None, ...]
         mean_est += images.sum()
-        noise_psd_est += jnp.sum(jnp.abs(cxim.fftn(images, axes=(-2, -1))) ** 2, axis=0)
+        noise_psd_est += jnp.sum(
+            jnp.abs(jnp.fft.fftn(images, axes=(-2, -1))) ** 2, axis=0
+        )
 
     mean_est /= n_images * n_mask_pixels
     noise_psd_est /= n_images * n_mask_pixels

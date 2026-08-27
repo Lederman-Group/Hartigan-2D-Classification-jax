@@ -59,7 +59,15 @@ def _remove_sample_from_class_average(
     rotation_op_complex = RotateFFT(
         angle, frequency_grid, class_average.rhs.dtype, **rotation_options
     )
-    rotation_op_real = RotateFFT(angle, frequency_grid, ctf.dtype, **rotation_options)
+    # The CTF lives in Fourier space already, so it must be rotated without the
+    # fftshift phase -- see `RotateFFT.applies_fftshift_phase`.
+    rotation_op_real = RotateFFT(
+        angle,
+        frequency_grid,
+        ctf.dtype,
+        applies_fftshift_phase=False,
+        **rotation_options,
+    )
 
     adj_ctf2 = rotation_op_real.adj_mv(ctf**2)
 

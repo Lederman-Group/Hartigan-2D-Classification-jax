@@ -1,8 +1,8 @@
 import abc
 from typing_extensions import override
 
-import cryojax.ndimage as cxim
 import equinox as eqx
+import jax.numpy as jnp
 from jaxtyping import Array, Complex, Float
 
 
@@ -23,7 +23,7 @@ class FourierMask(AbstractMask, strict=True):
 
     @override
     def __call__(self, x: Complex[Array, "y_dim x_dim"]) -> Complex[Array, "y_dim x_dim"]:
-        return cxim.fftn(cxim.ifftn(x) * self.array)
+        return jnp.fft.fftn(jnp.fft.ifftn(x) * self.array)
 
 
 class RealMask(AbstractMask, strict=True):

@@ -36,7 +36,9 @@ def plot_class_averages(
     class_averages_as_array = class_averages_as_array.copy()
 
     if is_fft:
-        class_averages_as_array = cxim.ifftn(class_averages_as_array, axes=(-2, -1)).real
+        class_averages_as_array = jnp.fft.ifftn(
+            class_averages_as_array, axes=(-2, -1)
+        ).real
 
     if padding_factor > 1.0:
         original_shape = (

@@ -13,6 +13,7 @@ from jaxtyping import Array, Complex, Float, Int
 from hartigan_2dclass.core import Class2DAverage
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
+from ..._fourier_utils import ifftn
 from ...jax_util import safe_divide
 from .._averaging_tool import convert_class_averages_to_array
 from ._base_grid_search import AbstractGridSearch
@@ -292,7 +293,15 @@ def _compute_hartigan_loss_marg_over_angles_and_shifts(
     rotation_op_complex = RotateFFT(
         angle, frequency_grid, class_average.rhs.dtype, **rotation_options
     )
-    rotation_op_real = RotateFFT(angle, frequency_grid, ctf.dtype, **rotation_options)
+    # The CTF lives in Fourier space already, so it must be rotated without the
+    # fftshift phase -- see `RotateFFT.applies_fftshift_phase`.
+    rotation_op_real = RotateFFT(
+        angle,
+        frequency_grid,
+        ctf.dtype,
+        applies_fftshift_phase=False,
+        **rotation_options,
+    )
 
     class_average_as_array = convert_class_averages_to_array(class_average)
 
@@ -371,7 +380,7 @@ def _estimate_optimal_shift_through_crosscorr(
     shift_search_area: Float[Array, " y_dim x_dim"],
     image_config: BasicImageConfig,
 ) -> tuple[Float[Array, " 2"], Float[Array, ""]]:
-    cross_corr_image = jnp.abs(cxim.ifftn(target_image_fft * template_image_fft.conj()))
+    cross_corr_image = jnp.abs(ifftn(target_image_fft * template_image_fft.conj()))
     cross_corr_image = jnp.where(shift_search_area > 1e-3, cross_corr_image, -jnp.inf)
     max_idx_raveled = jnp.argmax(cross_corr_image)
     max_idx = jnp.unravel_index(max_idx_raveled, cross_corr_image.shape)

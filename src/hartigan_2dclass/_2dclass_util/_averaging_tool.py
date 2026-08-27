@@ -1,6 +1,5 @@
 from typing import Any
 
-import cryojax.ndimage as cxim
 import equinox as eqx
 import jax.numpy as jnp
 from cryojax.jax_util import filter_bmap
@@ -217,6 +216,9 @@ def _adj_rotate_image(
     frequency_grid = image_config.get_frequency_grid(
         physical=False, padding=False, full=True
     )
+    # `_adj_rotate_image` is only used for CTF^2, which is defined directly in
+    # Fourier space and carries no fftshift modulation -- see
+    # `RotateFFT.applies_fftshift_phase`.
     rotation_op = RotateFFT(
         angle,
         frequency_grid,
@@ -224,6 +226,7 @@ def _adj_rotate_image(
         mode=rotation_options["mode"],
         order=rotation_options["order"],
         cval=rotation_options["cval"],
+        applies_fftshift_phase=False,
     )
     transf_image = rotation_op.adj_mv(image_fft)
 
@@ -298,7 +301,7 @@ def _compute_image_com(
     image_fft: Complex[Array, "y_dim x_dim"],
     coordinate_grid: Float[Array, "y_dim x_dim 2"],
 ) -> Float[Array, "2"]:
-    image = cxim.ifftn(image_fft)
+    image = jnp.fft.ifftn(image_fft)
     weights = jnp.abs(image)
     weights_mask = jnp.where(weights < 0.2 * weights.max(), 0.0, 1.0)
     weights = weights * weights_mask

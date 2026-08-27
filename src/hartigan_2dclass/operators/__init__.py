@@ -11,6 +11,5 @@ from ._masks import (
     RealMask as RealMask,
 )
 from ._rotation import (
-    Rotate as Rotate,
     RotateFFT as RotateFFT,
 )

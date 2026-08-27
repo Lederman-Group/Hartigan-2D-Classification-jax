@@ -7,7 +7,6 @@ these tests pin down is the part that is new: that each image is gathered agains
 the right class average, and that batching over images does not change the result.
 """
 
-import cryojax.ndimage as cxim
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
@@ -72,7 +71,7 @@ def _class_averages_from_templates(templates) -> Class2DAverage:
     """Wrap templates as a `Class2DAverage` whose `rhs / lhs` is the template."""
     return Class2DAverage(
         lhs=jnp.ones((templates.shape[0], BOX, BOX), dtype=complex),
-        rhs=cxim.fftn(templates, axes=(-2, -1)).astype(complex),
+        rhs=jnp.fft.fftn(templates, axes=(-2, -1)).astype(complex),
     )
 
 
