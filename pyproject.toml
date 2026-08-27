@@ -25,7 +25,8 @@ dependencies = [
   "cryospax==0.2.1",
   "pydantic",
   "PyYAML",
-  "lineax"
+  "lineax",
+  "matplotlib",
 ]
 
 [project.optional-dependencies]
