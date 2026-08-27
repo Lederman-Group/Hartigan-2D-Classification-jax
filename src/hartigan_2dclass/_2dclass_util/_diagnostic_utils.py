@@ -2,15 +2,12 @@ import cryojax.ndimage as cxim
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
-import seaborn as sns
 from matplotlib import rcParams
 
 
 color1 = "#1f77b4"
 color2 = "#fe6100"
 
-sns.set_context("paper")
-sns.set_style("white")
 
 rcParams["font.family"] = "sans-serif"
 # set font size
