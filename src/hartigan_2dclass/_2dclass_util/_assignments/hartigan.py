@@ -37,6 +37,7 @@ class HartiganClassAssignment(eqx.Module):  # BaseClassAssignment):
         n_images_in_parallel: int = 1,
         n_classes_in_parallel: int = 1,
         n_angles_in_parallel: int = 1,
+        image_range: tuple[int, int] | None = None,
     ) -> Class2DCarry:
         return _compute_online_hartigan_assignments(
             class2d_data=data,
@@ -48,6 +49,7 @@ class HartiganClassAssignment(eqx.Module):  # BaseClassAssignment):
             n_angles_in_parallel=n_angles_in_parallel,
             averaging_tool=averaging_tool,
             n_images_in_parallel=n_images_in_parallel,
+            image_range=image_range,
         )
 
 
@@ -171,7 +173,16 @@ def _compute_online_hartigan_assignments(
     n_angles_in_parallel: int,
     averaging_tool: Class2DAveraging,
     n_images_in_parallel: int = 100,
+    image_range: tuple[int, int] | None = None,
 ) -> Class2DCarry:
+    """Move samples between classes one at a time, Hartigan-style.
+
+    ``image_range`` restricts the sweep to rows ``[start, stop)`` of the data; it
+    defaults to every row. The minibatch driver uses it to visit only the newly
+    drawn samples, while the rest of the pool -- already assigned, and backing the
+    current class averages -- stays put and provides the context they are scored
+    against. Rows outside the range keep their assignment and pose.
+    """
     # Per-image contributions to the class averages, at the poses in the carry.
     # `update_class` sums these; precomputing them here means the two calls per
     # image below cost two masked sums instead of re-running the adjoint
@@ -300,9 +311,12 @@ def _compute_online_hartigan_assignments(
 
         return carry, adj_images, adj_ctfs2
 
+    n_pool = class2d_data["images_fft"].shape[0]
+    lower, upper = (0, n_pool) if image_range is None else image_range
+
     new_carry, _, _ = jax.lax.fori_loop(
-        lower=0,
-        upper=class2d_data["images_fft"].shape[0],
+        lower=lower,
+        upper=upper,
         body_fun=body_fn,
         init_val=(class2d_carry, precomputed["images_fft"], precomputed["ctfs"]),
     )

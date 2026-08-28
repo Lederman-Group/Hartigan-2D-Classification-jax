@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Int
 
-from hartigan_2dclass.core import Class2DAverage, Class2DCarry
+from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 
 
 # Keys written by the per-iteration `it_{i}_quantities.npz` / `final_solution.npz`
@@ -139,4 +139,116 @@ def carry_over_subset_state(
         angles=angles,
         shifts=shifts,
         class_populations=class_populations,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Minibatch pool bookkeeping.
+#
+# The online Hartigan minibatch loop keeps a pool of two batches: the batch it
+# processed last iteration (assigned, and backing the current class averages) and
+# a freshly drawn batch appended to it as unassigned rows. The sweep walks only
+# the new rows, so a new sample is asked the Hartigan question -- given everything
+# already clustered, where does this one belong? -- against a real pool.
+# --------------------------------------------------------------------------- #
+
+
+def _populations_from_assignments(
+    assignments: Int[Array, " n_images"], n_classes: int
+) -> Int[Array, " n_classes"]:
+    """Count members per class. A ``-1`` (unassigned) row counts toward nothing.
+
+    Note ``jnp.bincount`` cannot be used directly here: it would fold ``-1`` into
+    a real class.
+    """
+    class_idxs = jnp.arange(n_classes)
+    return jnp.sum(assignments[None, :] == class_idxs[:, None], axis=1)
+
+
+def concat_class2d_data(first: Class2DData, second: Class2DData) -> Class2DData:
+    """Stack two batches of raw data into one pool, ``first`` rows then ``second``.
+
+    ``image_config`` and ``mask`` are taken from ``first``; both batches must have
+    been extracted at the same box size for that to be meaningful.
+    """
+    if first["is_precomputed"] or second["is_precomputed"]:
+        raise ValueError(
+            "`concat_class2d_data` expects raw data. Precomputed contributions are "
+            "tied to a carry's poses, so they are rebuilt per sweep rather than "
+            "concatenated."
+        )
+    if first["images_fft"].shape[1:] != second["images_fft"].shape[1:]:
+        raise ValueError(
+            f"Image shapes differ: {first['images_fft'].shape[1:]} vs "
+            f"{second['images_fft'].shape[1:]}. Both batches must use the same box size."
+        )
+    return Class2DData(
+        images_fft=jnp.concatenate([first["images_fft"], second["images_fft"]], axis=0),
+        ctfs=jnp.concatenate([first["ctfs"], second["ctfs"]], axis=0),
+        image_config=first["image_config"],
+        mask=first["mask"],
+        is_precomputed=False,
+    )
+
+
+def append_unassigned_images(
+    carry: Class2DCarry,
+    new_indices: Int[Array, " n_new"],
+    n_classes: int,
+) -> Class2DCarry:
+    """Append ``new_indices`` to ``carry`` as unassigned rows.
+
+    The new rows get assignment ``-1`` and an identity pose: they are genuinely new
+    samples, with no contribution to the class averages yet. The Hartigan sweep
+    skips the leave-one-out removal for them and the grid search finds their pose
+    from scratch. ``class_averages`` is passed through unchanged and
+    ``class_populations`` is recomputed (so the new rows add nothing).
+    """
+    new_indices = jnp.asarray(new_indices, dtype=jnp.int32)
+    n_new = new_indices.shape[0]
+    assignments = jnp.concatenate(
+        [carry["assignments"], jnp.full((n_new,), -1, dtype=carry["assignments"].dtype)]
+    )
+    return Class2DCarry(
+        class_averages=carry["class_averages"],
+        data_indices=jnp.concatenate([carry["data_indices"], new_indices]),
+        assignments=assignments,
+        angles=jnp.concatenate(
+            [carry["angles"], jnp.zeros((n_new,), dtype=carry["angles"].dtype)]
+        ),
+        shifts=jnp.concatenate(
+            [carry["shifts"], jnp.zeros((n_new, 2), dtype=carry["shifts"].dtype)]
+        ),
+        class_populations=_populations_from_assignments(assignments, n_classes),
+    )
+
+
+def take_class2d_data(data: Class2DData, start: int, stop: int) -> Class2DData:
+    """Keep rows ``[start, stop)`` of a pool of raw data."""
+    return Class2DData(
+        images_fft=data["images_fft"][start:stop],
+        ctfs=data["ctfs"][start:stop],
+        image_config=data["image_config"],
+        mask=data["mask"],
+        is_precomputed=data["is_precomputed"],
+    )
+
+
+def take_carry_images(
+    carry: Class2DCarry, start: int, stop: int, n_classes: int
+) -> Class2DCarry:
+    """Keep the per-image rows ``[start, stop)`` of a pool carry.
+
+    ``class_averages`` is passed through as-is: it is a pool-level quantity, and
+    the caller re-accumulates it over the retained rows before the next sweep.
+    ``class_populations`` is recomputed so it describes the retained rows only.
+    """
+    assignments = carry["assignments"][start:stop]
+    return Class2DCarry(
+        class_averages=carry["class_averages"],
+        data_indices=carry["data_indices"][start:stop],
+        assignments=assignments,
+        angles=carry["angles"][start:stop],
+        shifts=carry["shifts"][start:stop],
+        class_populations=_populations_from_assignments(assignments, n_classes),
     )

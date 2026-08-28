@@ -20,8 +20,12 @@ from .._2dclass_util import (
 from ._base_classes import Class2DSolution
 from ._compute_final_classes import compute_final_classes
 from ._utils import (
+    append_unassigned_images,
+    concat_class2d_data,
     load_carry_from_checkpoint,
     restart_carry_for_subset,
+    take_carry_images,
+    take_class2d_data,
 )
 
 
@@ -167,141 +171,142 @@ def _run_2dclass_hartigan_kmeans_minibatch(
     initial_carry: Class2DCarry | None = None,
     start_iter: int = 0,
 ) -> tuple[Class2DCarry, int]:
+    """Online Hartigan over minibatches, keeping the previous batch as context.
+
+    Each iteration holds a pool of two batches: the one processed last iteration
+    (assigned, and backing the current class averages) and a freshly drawn one
+    appended as unassigned rows. The sweep walks only the new rows, so each new
+    sample answers Hartigan's question -- given everything already clustered,
+    where does this one belong? -- and is folded into the pool before the next
+    sample is considered. Afterwards the new half becomes the retained batch and
+    the old half is dropped.
+
+    The class averages an iteration ends with are a sum over the new batch only.
+    The retained batch anchors the assignment decisions during the sweep, but its
+    poses were fit against the previous iteration's averages, so including it in
+    the final sum would blur the templates. That also keeps the loop's invariant
+    simple: the averages entering a sweep are always the sum over the pool's
+    assigned rows, which are exactly the retained batch.
+    """
     n_images = len(relion_dataset)
+    n_classes = toolbox.n_classes
 
-    key_assign, key_init, key_temp, key_subset = jr.split(key, 4)
+    key_init, key_temp, key_subset = jr.split(key, 3)
+
+    # --- Seed the retained batch -------------------------------------------- #
     key_subset, subkey = jr.split(key_subset)
-    subset_indices = jr.choice(subkey, n_images, (subset_size,), replace=False)
-
-    print(subset_indices.shape)
-
-    data = toolbox.extract_data(
+    retained_indices = np.asarray(
+        jr.choice(subkey, n_images, (subset_size,), replace=False)
+    )
+    retained_data = toolbox.extract_data(
         relion_dataset=relion_dataset,
-        indices=subset_indices,
-        # downsample_box_size=32,
+        indices=retained_indices,
         downsample_box_size=target_box_size,
         whitening_filter=whitening_filter,
     )
 
     if initial_carry is None:
         print("Initializing class averages...")
-        carry = toolbox.initialize_classes(
+        retained_carry = toolbox.initialize_classes(
             key=key_init,
-            data=data,
-            data_indices=subset_indices,
+            data=retained_data,
+            data_indices=retained_indices,
         )
 
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(
-                carry["class_averages"],
-                mask=data["mask"],
+                retained_carry["class_averages"],
+                mask=retained_data["mask"],
             )
             plot_class_averages(
                 class_avgs_as_array,
-                carry["assignments"],
+                retained_carry["assignments"],
                 os.path.join(diagnostic_output_dir, "initial_class_averages.png"),
                 padding_factor=toolbox.dataset_preprocessor.padding_factor,
             )
-
-        carry = toolbox.assign(
-            data=data,
-            carry=carry,
-            method="b-lloyd",
-            key=key_temp,
-            uncertainty=10.0,
-        )
-        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
     else:
         print("Continuing from a saved checkpoint...")
-        carry = restart_carry_for_subset(
-            initial_carry["class_averages"], subset_indices, toolbox.n_classes
+        retained_carry = restart_carry_for_subset(
+            initial_carry["class_averages"], retained_indices, n_classes
         )
+
+    # Whether the class averages came from a random initialization or a
+    # checkpoint, the retained batch needs assignments and poses that actually
+    # back them: the sweep's `update_class` recomputes each class as a sum over
+    # the pool, so anything not represented in the pool would be discarded. One
+    # `b-lloyd` pass seeds that state and the re-average makes lhs/rhs a
+    # from-scratch sum over it. This is the only batched assignment in the run.
+    retained_carry = toolbox.assign(
+        data=retained_data,
+        carry=retained_carry,
+        method="b-lloyd",
+        key=key_temp,
+        uncertainty=10.0,
+    )
+    retained_carry = toolbox.average(
+        data=retained_data, carry=retained_carry, centers_rhs=True
+    )
 
     n_iters = start_iter
-
-    # ordered_indices = jnp.arange(n_images)
-    # current_box_size = 32
-    old_assignments = carry["assignments"].copy()
-    old_shifts = carry["shifts"].copy()
-    old_angles = carry["angles"].copy()
     print("Running Hartigan iterations...")
-    for i in tqdm(range(max_iters - start_iter), desc="iter"):
-        # if i == max_iters // 2:
-        #     current_box_size = 64
-
-        #     data = toolbox.extract_data(
-        #         relion_dataset=relion_dataset,
-        #         indices=subset_indices,
-        #         downsample_box_size=current_box_size,
-        #         whitening_filter=whitening_filter,
-        #     )
-
-        #     carry = toolbox.average(
-        #         data=data,
-        #         carry=carry,
-        #         centers_rhs=True if toolbox.estimates_shifts else False,
-        #     )
-
+    # No convergence check: every iteration holds a different pool, so comparing
+    # per-image state against the previous iteration compares different particles.
+    for _ in tqdm(range(max_iters - start_iter), desc="iter"):
+        # --- Draw a new batch, disjoint from the retained one ---------------- #
+        # Sampling from the complement keeps an image from sitting in the pool
+        # twice, which would double-count it and let it be scored against itself.
         key_subset, subkey = jr.split(key_subset)
-        # old_subset_indices = subset_indices.copy()
-
-        subset_indices = jr.choice(
-            subkey,
-            n_images,
-            (subset_size,),
-            replace=False,
+        available = np.setdiff1d(np.arange(n_images), retained_indices)
+        new_indices = np.asarray(
+            jr.choice(subkey, available, (subset_size,), replace=False)
         )
-
-        # print("extracting data...")
-        data = toolbox.extract_data(
+        new_data = toolbox.extract_data(
             relion_dataset=relion_dataset,
-            indices=subset_indices,
-            # downsample_box_size=current_box_size,
+            indices=new_indices,
             downsample_box_size=target_box_size,
             whitening_filter=whitening_filter,
         )
 
-        # Restore the state of images that also appeared in the previous subset;
-        # genuinely new images start unassigned (see carry_over_subset_state).
-        # carry = carry_over_subset_state(
-        #     carry,
-        #     old_subset_indices=old_subset_indices,
-        #     new_subset_indices=subset_indices,
-        #     n_images=n_images,
-        #     n_classes=toolbox.n_classes,
-        # )
+        # --- Build the pool: retained (assigned) ++ new (unassigned) --------- #
+        pool_data = concat_class2d_data(retained_data, new_data)
+        pool_carry = append_unassigned_images(retained_carry, new_indices, n_classes)
 
-        # carry["assignments"] = jnp.full((subset_size,), -1, dtype=jnp.int32)
-        # `data` was re-extracted for a new subset, so the carry's per-image rows
-        # now refer to those particles.
-        carry["data_indices"] = jnp.asarray(subset_indices, dtype=jnp.int32)
+        # No re-average is needed here: `retained_carry`'s class averages are
+        # already the sum over the retained batch at its stored poses (that is what
+        # the end-of-iteration average below computes), and the retained rows are
+        # exactly the pool's assigned rows. The batch dropped last iteration is
+        # gone from both the pool and the averages.
 
-        carry = toolbox.assign(
-            data=data,
-            carry=carry,
-            method="b-lloyd",
-        )
-        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
-
-        # print("Running Hartigan's assignment...")
-        carry = toolbox.assign(
-            data=data,
-            carry=carry,
+        # --- Hartigan over the new rows only -------------------------------- #
+        pool_carry = toolbox.assign(
+            data=pool_data,
+            carry=pool_carry,
             method="on-hartigan",
+            image_range=(subset_size, 2 * subset_size),
         )
 
-        # print(carry["angles"], carry["shifts"])
+        # --- The new batch becomes the retained batch ----------------------- #
+        retained_data = take_class2d_data(pool_data, subset_size, 2 * subset_size)
+        retained_carry = take_carry_images(
+            pool_carry, subset_size, 2 * subset_size, n_classes
+        )
+        retained_indices = new_indices
 
-        # print("Averaging class averages...")
-        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+        # Re-average over the new batch ALONE. The retained batch's poses were fit
+        # against the previous iteration's class averages, so leaving it in the sum
+        # blurs the templates -- its job was to make the Hartigan question
+        # well-posed during the sweep, not to define the templates.
+        retained_carry = toolbox.average(
+            data=retained_data, carry=retained_carry, centers_rhs=True
+        )
 
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(
-                carry["class_averages"], mask=data["mask"]
+                retained_carry["class_averages"], mask=retained_data["mask"]
             )
             plot_class_averages(
                 class_avgs_as_array,
-                carry["assignments"],
+                retained_carry["assignments"],
                 os.path.join(diagnostic_output_dir, f"hartigan_it_{n_iters}.png"),
                 padding_factor=toolbox.dataset_preprocessor.padding_factor,
             )
@@ -311,34 +316,17 @@ def _run_2dclass_hartigan_kmeans_minibatch(
                     diagnostic_output_dir,
                     f"hartigan_it_{n_iters}_quantities.npz",
                 ),
-                class_averages_rhs=carry["class_averages"].rhs,
-                class_averages_lhs=carry["class_averages"].lhs,
-                assignments=carry["assignments"],
-                angles=carry["angles"],
-                shifts=carry["shifts"],
-                subset_indices=subset_indices,
-                data_indices=carry["data_indices"],
+                class_averages_rhs=retained_carry["class_averages"].rhs,
+                class_averages_lhs=retained_carry["class_averages"].lhs,
+                assignments=retained_carry["assignments"],
+                angles=retained_carry["angles"],
+                shifts=retained_carry["shifts"],
+                subset_indices=retained_carry["data_indices"],
+                data_indices=retained_carry["data_indices"],
             )
         n_iters += 1
 
-        if (
-            jnp.all(carry["assignments"] == old_assignments)
-            and jnp.allclose(carry["shifts"], old_shifts)
-            and jnp.allclose(carry["angles"], old_angles)
-        ):
-            break
-        old_assignments = carry["assignments"].copy()
-        old_shifts = carry["shifts"].copy()
-        old_angles = carry["angles"].copy()
-
-        # if jnp.all(carry["assignments"] == old_assignments):
-        #     break
-        # if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
-        #     break
-        # old_old_assignments = old_assignments.copy()
-        # old_assignments = carry["assignments"].copy()
-
-    return carry, n_iters
+    return retained_carry, n_iters
 
 
 def _run_2dclass_hartigan_kmeans_nobatch(

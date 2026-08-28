@@ -245,7 +245,18 @@ class Class2DToolbox(eqx.Module):
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
+        image_range: tuple[int, int] | None = None,
     ) -> Class2DCarry:
+        """Assign images to classes with `method`.
+
+        `image_range` restricts an `on-hartigan` sweep to rows `[start, stop)` of
+        `data`, leaving the rest of the pool assigned as-is; it is only meaningful
+        for that method.
+        """
+        if image_range is not None and method != "on-hartigan":
+            raise ValueError(
+                f"`image_range` is only supported by 'on-hartigan', not {method!r}."
+            )
         if method == "b-lloyd":
             carry = self.assignment_tool["batch_lloyd"](
                 data=data,
@@ -255,6 +266,7 @@ class Class2DToolbox(eqx.Module):
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+                n_angles_in_parallel=self.compute_settings["n_angles_in_parallel"],
             )
         elif method == "b-hartigan":
             carry = self.assignment_tool["batch_hartigan"](
@@ -265,6 +277,7 @@ class Class2DToolbox(eqx.Module):
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+                n_angles_in_parallel=self.compute_settings["n_angles_in_parallel"],
             )
         elif method == "on-lloyd":
             carry = self.assignment_tool["online_lloyd"](
@@ -275,6 +288,7 @@ class Class2DToolbox(eqx.Module):
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+                n_angles_in_parallel=self.compute_settings["n_angles_in_parallel"],
                 averaging_tool=self.averaging_tool,
             )
         elif method == "on-hartigan":
@@ -286,7 +300,9 @@ class Class2DToolbox(eqx.Module):
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
+                n_angles_in_parallel=self.compute_settings["n_angles_in_parallel"],
                 averaging_tool=self.averaging_tool,
+                image_range=image_range,
             )
 
         else:

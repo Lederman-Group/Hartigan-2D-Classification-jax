@@ -304,3 +304,81 @@ def test_online_assignment_output_is_self_consistent(image_config, mask):
     )
     assert _rel_err(out["class_averages"].rhs, reference.rhs) < REL_TOL
     assert _rel_err(out["class_averages"].lhs, reference.lhs) < REL_TOL
+
+
+def test_online_assignment_over_a_row_range_only_touches_those_rows(image_config):
+    """The minibatch sweep: a pool of an assigned batch plus a new unassigned one,
+    swept over the new rows only.
+
+    Three things have to hold, and an off-by-one in ``image_range`` breaks at least
+    one of them: the retained rows come back untouched, every new row gets placed,
+    and the returned averages are still ``sum_i contribution(i, pose_i)`` over the
+    whole pool.
+    """
+    coordinate_grid = image_config.get_coordinate_grid(physical=False)
+    mask = FourierMask(
+        array=cxim.CircularCosineMask(
+            coordinate_grid, radius=BOX * 0.5, rolloff_width=1.0
+        ).get()
+    )
+
+    # retained batch: assigned, with poses. new batch: unassigned, identity pose.
+    ret_im, ret_ctf, ret_ang, ret_sh, ret_as = _random_problem(jr.key(11), 2.0)
+    new_im, new_ctf, _, _, _ = _random_problem(jr.key(12), 2.0)
+
+    images = jnp.concatenate([ret_im, new_im])
+    ctfs = jnp.concatenate([ret_ctf, new_ctf])
+    angles = jnp.concatenate([ret_ang, jnp.zeros(N_IMAGES)])
+    shifts = jnp.concatenate([ret_sh, jnp.zeros((N_IMAGES, 2))])
+    assignments = jnp.concatenate([ret_as, jnp.full((N_IMAGES,), -1, dtype=ret_as.dtype)])
+
+    data = Class2DData(
+        images_fft=images,
+        ctfs=ctfs,
+        image_config=image_config,
+        mask=mask,
+        is_precomputed=False,
+    )
+    # class averages back the retained rows only, as after the driver's
+    # pre-sweep average over the pool.
+    class_averages = _scratch_average(
+        ret_im, ret_ctf, ret_ang, ret_sh, ret_as, image_config
+    )
+    carry = Class2DCarry(
+        data_indices=jnp.arange(2 * N_IMAGES),
+        assignments=assignments,
+        angles=angles,
+        shifts=shifts,
+        class_averages=class_averages,
+        class_populations=jnp.bincount(ret_as, length=N_CLASSES),
+    )
+    grid_search = HartiganHierarchicalSE3Search(
+        shift_search_range_in_A=10.0, base_res=1, n_candidates=3, n_rounds=2
+    )
+    out = _compute_online_hartigan_assignments(
+        class2d_data=data,
+        class2d_carry=carry,
+        n_classes=N_CLASSES,
+        grid_search=grid_search,
+        rotation_options=ROTATION_OPTIONS,
+        n_classes_in_parallel=1,
+        n_angles_in_parallel=1,
+        averaging_tool=Class2DAveraging(n_classes=N_CLASSES),
+        n_images_in_parallel=N_IMAGES,
+        image_range=(N_IMAGES, 2 * N_IMAGES),
+    )
+
+    # the retained rows are untouched
+    assert jnp.array_equal(out["assignments"][:N_IMAGES], ret_as)
+    assert jnp.array_equal(out["angles"][:N_IMAGES], ret_ang)
+    assert jnp.array_equal(out["shifts"][:N_IMAGES], ret_sh)
+
+    # every new row was placed
+    assert jnp.all(out["assignments"][N_IMAGES:] >= 0)
+
+    # and the averages describe the whole pool at its final poses
+    reference = _scratch_average(
+        images, ctfs, out["angles"], out["shifts"], out["assignments"], image_config
+    )
+    assert _rel_err(out["class_averages"].rhs, reference.rhs) < REL_TOL
+    assert _rel_err(out["class_averages"].lhs, reference.lhs) < REL_TOL
