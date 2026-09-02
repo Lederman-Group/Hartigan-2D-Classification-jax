@@ -9,6 +9,7 @@
 
 from . import (
     operators as operators,
+    utils as utils,
 )
 from ._2dclass import (
     BatchHartigan2DClass as BatchHartigan2DClass,
@@ -25,6 +26,7 @@ from ._2dclass_util import (
     LloydClassAssignment as LloydClassAssignment,
     LloydHierarchicalSE3Search as LloydHierarchicalSE3Search,
     plot_class_averages as plot_class_averages,
+    plot_class_averages_from_carry as plot_class_averages_from_carry,
 )
 from .hartigan_2dclass_version import __version__
 

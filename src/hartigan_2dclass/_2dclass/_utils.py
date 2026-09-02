@@ -29,6 +29,11 @@ def load_carry_from_checkpoint(path: str | pathlib.Path, n_classes: int) -> Clas
     ``data_indices`` (which dataset particle each row refers to) is read from the
     ``data_indices`` key, falling back to the older ``subset_indices`` name.
     Checkpoints predating both are assumed to cover the dataset in order.
+
+    The restored averages are only valid at the box size the run was fitted at.
+    To score or re-average a finished run at a *different* resolution, use
+    ``hartigan_2dclass.utils.init_carry_from_solution``, which reads the same
+    file but zeroes the averages so they can be rebuilt for new data.
     """
     with np.load(path) as data:
         missing = [k for k in _REQUIRED_CHECKPOINT_KEYS if k not in data]

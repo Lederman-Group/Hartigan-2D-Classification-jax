@@ -4,6 +4,12 @@ import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from matplotlib import rcParams
 
+from hartigan_2dclass.core import Class2DCarry
+from hartigan_2dclass.operators import FourierMask, LowpassFilter
+
+from ._averaging_tool import convert_class_averages_to_array
+from .toolbox import Class2DToolbox
+
 
 color1 = "#1f77b4"
 color2 = "#fe6100"
@@ -28,6 +34,7 @@ def plot_class_averages(
     padding_factor=1.0,
     is_fft=True,
     sorts_by_population=True,
+    populations=None,
 ):
     n_classes = class_averages_as_array.shape[0]
     class_averages_as_array = class_averages_as_array.copy()
@@ -54,7 +61,11 @@ def plot_class_averages(
         n_rows, n_cols, figsize=(n_cols * 3, n_rows * 3), layout="constrained"
     )
 
-    populations = jnp.bincount(assignments, minlength=n_classes)
+    if populations is None:
+        # `jnp.bincount` clamps rather than drops, so a -1 (unassigned) would be
+        # counted toward class 0. Callers holding a carry should pass its
+        # `class_populations`, which excludes them.
+        populations = jnp.bincount(assignments, minlength=n_classes)
 
     if sorts_by_population:
         sort_idxs = jnp.argsort(populations, descending=True)
@@ -74,3 +85,57 @@ def plot_class_averages(
         plt.savefig(filename, dpi=300, bbox_inches="tight")
         plt.close(fig)
     return
+
+
+def plot_class_averages_from_carry(
+    carry: Class2DCarry,
+    toolbox: Class2DToolbox | None = None,
+    filename=None,
+    *,
+    mask: FourierMask | None = None,
+    lp_filter: LowpassFilter | None = None,
+    padding_factor: float | None = None,
+    sorts_by_population: bool = True,
+):
+    """Plot the class averages held by a carry.
+
+    Wraps `plot_class_averages`, doing the `convert_class_averages_to_array`
+    step and pulling the assignments and populations off the carry. The carry's
+    own `class_populations` are used for the per-panel counts rather than
+    recounting the assignments, so images left unassigned (`-1`) are not
+    credited to class 0.
+
+    The carry must have been through `Class2DToolbox.average` (or come from a
+    fit); the initializers in `hartigan_2dclass.utils` leave `class_averages`
+    zeroed, and plotting one of those directly gives blank panels.
+
+    **Arguments:**
+
+    - `carry`: The carry to plot.
+    - `toolbox`: The toolbox the carry was fitted with, used only to recover
+        `padding_factor` so the padded box is cropped back. Pass it whenever
+        preprocessing padded the images, or give `padding_factor` directly.
+    - `filename`: Where to save the figure. If `None` the figure is left open,
+        which is what displays it in a notebook.
+    - `mask`: Fourier mask applied to the averages. Defaults to no mask; pass
+        `data["mask"]` to match what a fit's per-iteration diagnostics show.
+    - `lp_filter`: Low-pass filter applied to the averages.
+    - `padding_factor`: Overrides the value taken from `toolbox`.
+    - `sorts_by_population`: Show the most-populated class first.
+    """
+    if padding_factor is None:
+        padding_factor = (
+            1.0 if toolbox is None else toolbox.dataset_preprocessor.padding_factor
+        )
+
+    return plot_class_averages(
+        convert_class_averages_to_array(
+            carry["class_averages"], mask=mask, lp_filter=lp_filter
+        ),
+        carry["assignments"],
+        filename,
+        padding_factor=padding_factor,
+        is_fft=True,
+        sorts_by_population=sorts_by_population,
+        populations=carry["class_populations"],
+    )
