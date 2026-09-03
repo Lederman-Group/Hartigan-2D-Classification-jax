@@ -84,7 +84,17 @@ class Hartigan2DClass(eqx.Module):
         if self.uses_minibatches:
             assert self.batch_size_per_class is not None
             subset_size = self.toolbox.n_classes * self.batch_size_per_class
-            subset_size = min(subset_size, len(relion_dataset))
+            # The pool holds two batches drawn without overlap, so a batch can
+            # be at most half the dataset.
+            max_subset_size = len(relion_dataset) // 2
+            if subset_size > max_subset_size:
+                print(
+                    f"Capping the minibatch at {max_subset_size} images "
+                    f"(requested {subset_size}): the pool holds two "
+                    f"non-overlapping batches, so a batch cannot exceed half of "
+                    f"the {len(relion_dataset)}-image dataset."
+                )
+                subset_size = max_subset_size
 
             phase1_carry, n_iters = _run_2dclass_hartigan_kmeans_minibatch(
                 key=key,

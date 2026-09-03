@@ -10,6 +10,11 @@ from jaxtyping import Array, Complex, Float, Int, PRNGKeyArray
 from hartigan_2dclass.core import Class2DAverage, Class2DCarry, Class2DData
 from hartigan_2dclass.operators import FourierMask, PhaseShiftFFT, RotateFFT
 
+from .._averaging_tool import (
+    _adj_rotate_and_translate_image_batch,
+    _adj_rotate_image_batch,
+    Class2DAveraging,
+)
 from .._grid_search import HartiganHierarchicalSE3Search
 
 
@@ -25,21 +30,27 @@ class BatchHartiganClassAssignment(eqx.Module):  # BaseClassAssignment):
         data: Class2DData,
         carry: Class2DCarry,
         rotation_options: dict[str, Any],
+        averaging_tool: Class2DAveraging,
         *,
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
         n_images_in_parallel: int = 1,
         n_classes_in_parallel: int = 1,
         n_angles_in_parallel: int = 1,
+        chunk_size: int | None = None,
+        image_range: tuple[int, int] | None = None,
     ) -> Class2DCarry:
         return _compute_batch_hartigan_assignments(
             class2d_data=data,
             class2d_carry=carry,
             grid_search=self.grid_search,
             rotation_options=rotation_options,
+            averaging_tool=averaging_tool,
             n_images_in_parallel=n_images_in_parallel,
             n_classes_in_parallel=n_classes_in_parallel,
             n_angles_in_parallel=n_angles_in_parallel,
+            chunk_size=chunk_size,
+            image_range=image_range,
         )
 
 
@@ -245,63 +256,189 @@ def _hartigan_score_batch_over_centroids(
 #     return jax.lax.fori_loop(0, n_classes, body, (assignments, angles, shifts))
 
 
+def _precomputed_view(
+    class2d_data: Class2DData,
+    adj_images: Complex[Array, "n_images y_dim x_dim"],
+    adj_ctfs2: Float[Array, "n_images y_dim x_dim"],
+) -> Class2DData:
+    """Wrap per-image adjoint contributions as a precomputed `Class2DData`."""
+    return Class2DData(
+        images_fft=adj_images,
+        ctfs=adj_ctfs2,
+        image_config=class2d_data["image_config"],
+        mask=class2d_data["mask"],
+        is_precomputed=True,
+    )
+
+
+def _populations_from_assignments(
+    assignments: Int[Array, " n_images"], n_classes: int
+) -> Int[Array, " n_classes"]:
+    """Count members per class; a ``-1`` (unassigned) row counts toward nothing."""
+    class_idxs = jnp.arange(n_classes)
+    return jnp.sum(assignments[None, :] == class_idxs[:, None], axis=1)
+
+
 @eqx.filter_jit
 def _compute_batch_hartigan_assignments(
     class2d_data: Class2DData,
     class2d_carry: Class2DCarry,
     grid_search: HartiganHierarchicalSE3Search,
     rotation_options: dict[str, Any],
+    averaging_tool: Class2DAveraging,
     *,
     key: PRNGKeyArray | None = None,
     uncertainty: float = 0.0,
     n_images_in_parallel: int,
     n_classes_in_parallel: int,
     n_angles_in_parallel: int,
+    chunk_size: int | None = None,
+    image_range: tuple[int, int] | None = None,
 ) -> Class2DCarry:
-    hartigan_scores, angles, shifts = filter_bmap(
-        lambda x: _hartigan_score_batch_over_centroids(
-            x[0],
-            x[1],
-            x[2],
-            x[3],
-            x[4],
-            class2d_carry["class_averages"],
-            class2d_carry["class_populations"],
-            class2d_data["image_config"],
-            class2d_data["mask"],
-            grid_search,
-            rotation_options,
-            n_classes_in_parallel,
-            n_angles_in_parallel,
-        ),
-        xs=(
-            class2d_data["images_fft"],
-            class2d_data["ctfs"],
-            class2d_carry["angles"],
-            class2d_carry["shifts"],
-            class2d_carry["assignments"],
-        ),
-        batch_size=n_images_in_parallel,
+    """Assign images in chunks, re-averaging after each one.
+
+    The Hartigan score is a *single-point* quantity: the SSE change from moving
+    one image, assuming the class average is then re-solved. A large part of that
+    gain comes from the average being free to shift toward the image, which is
+    proportional to ``1 / class_average.lhs`` -- so a lightly-weighted class looks
+    almost free to join. That is correct for one image and catastrophic for many:
+    assign a whole batch at once and every image independently concludes the same
+    thing, so they all pile into the lightest class, which then flattens the
+    remaining classes to nothing. (Lloyd is immune, its score carries no such
+    term.)
+
+    Chunking bounds the damage. At most ``chunk_size`` images move before the
+    averages are recomputed, and the recompute raises the receiving class' ``lhs``
+    and removes the incentive. ``chunk_size=1`` is online Hartigan; ``chunk_size``
+    equal to the number of images being assigned is the unstable single-shot
+    batch.
+
+    The averages must stay backed by data across chunks, or a class emptied by the
+    first chunk is scored ``+inf`` forever. In the minibatch driver that is what
+    the retained-batch pool is for; with ``image_range`` the sweep touches only the
+    new rows and the retained rows hold the classes up.
+
+    ``image_range`` restricts the sweep to rows ``[start, stop)`` (default: every
+    row). Rows outside it keep their assignment and pose but still count toward
+    the class averages.
+    """
+    n_images = class2d_data["images_fft"].shape[0]
+    n_classes = class2d_carry["class_populations"].shape[0]
+    start, stop = (0, n_images) if image_range is None else image_range
+    n_to_assign = stop - start
+    chunk = n_to_assign if chunk_size is None else min(chunk_size, n_to_assign)
+    # ceil division; a final partial chunk is slid back to overlap the previous
+    # one (`dynamic_slice` clamps), which just re-scores a few rows -- harmless,
+    # since a re-scored row is removed from its class before being placed again.
+    n_chunks = -(-n_to_assign // chunk)
+
+    # Per-image contributions to the class averages, so the re-average after each
+    # chunk is a masked sum rather than a full pass of adjoint transforms.
+    precomputed = averaging_tool.precompute(
+        class2d_data,
+        class2d_carry,
+        rotation_options,
+        n_images_in_parallel=n_images_in_parallel,
     )
 
-    new_assignments = jnp.argmin(hartigan_scores, axis=1)
-    # min_loss = jnp.min(hartigan_scores, axis=1)
+    def body_fn(k, loop_carry):
+        carry, adj_images, adj_ctfs2 = loop_carry
+        lo = start + k * chunk
 
-    n_images = new_assignments.shape[0]
-    n_classes = class2d_carry["class_populations"].shape[0]
-    selected_angles = angles[jnp.arange(n_images), new_assignments]
-    selected_shifts = shifts[jnp.arange(n_images), new_assignments]
+        images = jax.lax.dynamic_slice_in_dim(class2d_data["images_fft"], lo, chunk)
+        ctfs = jax.lax.dynamic_slice_in_dim(class2d_data["ctfs"], lo, chunk)
+        angles = jax.lax.dynamic_slice_in_dim(carry["angles"], lo, chunk)
+        shifts = jax.lax.dynamic_slice_in_dim(carry["shifts"], lo, chunk)
+        assignments = jax.lax.dynamic_slice_in_dim(carry["assignments"], lo, chunk)
 
-    # # Empty clusters scored +inf above, so none were selected. Reseed them
-    # # explicitly with the worst-fitting images (batch analogue of the online
-    # # one-image-at-a-time reseed).
-    # new_assignments, selected_angles, selected_shifts = _reseed_empty_clusters(
-    #     new_assignments, selected_angles, selected_shifts, min_loss, n_classes
-    # )
+        hartigan_scores, opt_angles, opt_shifts = filter_bmap(
+            lambda x: _hartigan_score_batch_over_centroids(
+                x[0],
+                x[1],
+                x[2],
+                x[3],
+                x[4],
+                carry["class_averages"],
+                carry["class_populations"],
+                class2d_data["image_config"],
+                class2d_data["mask"],
+                grid_search,
+                rotation_options,
+                n_classes_in_parallel,
+                n_angles_in_parallel,
+            ),
+            xs=(images, ctfs, angles, shifts, assignments),
+            batch_size=n_images_in_parallel,
+        )
 
-    class2d_carry["assignments"] = new_assignments
-    class2d_carry["angles"] = selected_angles
-    class2d_carry["shifts"] = selected_shifts
-    class2d_carry["class_populations"] = jnp.bincount(new_assignments, length=n_classes)
+        new_assignments = jnp.argmin(hartigan_scores, axis=1)
+        rows = jnp.arange(chunk)
+        new_angles = opt_angles[rows, new_assignments]
+        new_shifts = opt_shifts[rows, new_assignments]
 
-    return class2d_carry
+        carry["assignments"] = jax.lax.dynamic_update_slice_in_dim(
+            carry["assignments"],
+            new_assignments.astype(carry["assignments"].dtype),
+            lo,
+            0,
+        )
+        carry["angles"] = jax.lax.dynamic_update_slice_in_dim(
+            carry["angles"], new_angles, lo, 0
+        )
+        carry["shifts"] = jax.lax.dynamic_update_slice_in_dim(
+            carry["shifts"], new_shifts, lo, 0
+        )
+        carry["class_populations"] = _populations_from_assignments(
+            carry["assignments"], n_classes
+        )
+
+        # The chunk's poses changed, so its cached contributions are stale.
+        # Rebuild them from the raw image and CTF (not from their previous value,
+        # so nothing accumulates over the chunks).
+        adj_images = jax.lax.dynamic_update_slice_in_dim(
+            adj_images,
+            _adj_rotate_and_translate_image_batch(
+                ctfs * images,
+                new_angles,
+                new_shifts,
+                class2d_data["image_config"],
+                n_images_in_parallel=n_images_in_parallel,
+                rotation_options=rotation_options,
+            ),
+            lo,
+            0,
+        )
+        adj_ctfs2 = jax.lax.dynamic_update_slice_in_dim(
+            adj_ctfs2,
+            _adj_rotate_image_batch(
+                jnp.abs(ctfs) ** 2,
+                new_angles,
+                class2d_data["image_config"],
+                n_images_in_parallel=n_images_in_parallel,
+                rotation_options=rotation_options,
+            ),
+            lo,
+            0,
+        )
+
+        # Re-average so the next chunk is scored against updated templates. This
+        # is the step that removes the flooding incentive. `centers_rhs=False`:
+        # re-centering would move every image's shift and invalidate every cached
+        # contribution, so the driver centers once after the sweep instead.
+        carry = averaging_tool(
+            data=_precomputed_view(class2d_data, adj_images, adj_ctfs2),
+            carry=carry,
+            rotation_options=rotation_options,
+            centers_rhs=False,
+            n_images_in_parallel=n_images_in_parallel,
+        )
+
+        return carry, adj_images, adj_ctfs2
+
+    new_carry, _, _ = jax.lax.fori_loop(
+        lower=0,
+        upper=n_chunks,
+        body_fun=body_fn,
+        init_val=(class2d_carry, precomputed["images_fft"], precomputed["ctfs"]),
+    )
+    return new_carry

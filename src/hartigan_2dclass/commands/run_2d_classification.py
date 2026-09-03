@@ -168,6 +168,15 @@ class Run2DClassificationConfig(BaseModel, extra="forbid"):
         100,
         description="Minibatch size per class. Required when uses_minibatches is True.",
     )
+    chunk_size_per_class: Optional[PositiveInt] = Field(
+        1,
+        description="'b-hartigan' only. Assign the batch in chunks of n_classes * "
+        "chunk_size_per_class images, re-averaging after each chunk. This is a "
+        "stability knob: the Hartigan score is a single-point quantity, so a whole "
+        "batch assigned against fixed averages collapses into the lightest class. "
+        "1 is closest to online Hartigan; None reproduces that unstable single-shot "
+        "batch.",
+    )
     rng_seed: NonNegativeInt = Field(0, description="Seed for the JAX PRNG key.")
 
     # Restart
@@ -405,11 +414,18 @@ def main(args: argparse.Namespace) -> None:
         whitening_filter = jnp.asarray(np.load(wf_path))
 
     # Build and run the classifier.
+    # `chunk_size_per_class` only exists on the batch-Hartigan solver.
+    method_kwargs = (
+        dict(chunk_size_per_class=config.chunk_size_per_class)
+        if config.method == "b-hartigan"
+        else {}
+    )
     class2d = METHOD_TO_CLASS[config.method](
         max_iters=config.max_iters,
         toolbox=toolbox,
         uses_minibatches=config.uses_minibatches,
         batch_size_per_class=config.batch_size_per_class,
+        **method_kwargs,
     )
 
     logging.info("Running 2D classification with method '%s'...", config.method)

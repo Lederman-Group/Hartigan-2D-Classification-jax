@@ -22,14 +22,30 @@ from .._2dclass_util import (
 from ._base_classes import Class2DSolution
 from ._compute_final_classes import compute_final_classes
 from ._utils import (
+    append_unassigned_images,
+    concat_class2d_data,
     load_carry_from_checkpoint,
     restart_carry_for_subset,
+    take_carry_images,
+    take_class2d_data,
 )
 
 
 class BatchHartigan2DClass(eqx.Module):
+    """Batch Hartigan, assigning images in chunks and re-averaging after each.
+
+    `chunk_size_per_class` sets the chunk to `n_classes * chunk_size_per_class`
+    images. It is a stability knob, not a performance one: the Hartigan score is a
+    single-point quantity, so assigning a whole batch against fixed averages makes
+    every image pile into the lightest class (see
+    `_compute_batch_hartigan_assignments`). Chunking bounds how far that can go
+    before the averages are recomputed. `chunk_size_per_class=1` is closest to
+    online Hartigan; `None` reproduces the unstable single-shot batch.
+    """
+
     max_iters: int
     batch_size_per_class: int | None
+    chunk_size_per_class: int | None
     toolbox: Class2DToolbox
     uses_minibatches: bool
 
@@ -39,6 +55,7 @@ class BatchHartigan2DClass(eqx.Module):
         toolbox: Class2DToolbox,
         *,
         batch_size_per_class: int | None = None,
+        chunk_size_per_class: int | None = None,
         uses_minibatches: bool = False,
     ):
         if uses_minibatches:
@@ -47,6 +64,7 @@ class BatchHartigan2DClass(eqx.Module):
         else:
             self.batch_size_per_class = None
 
+        self.chunk_size_per_class = chunk_size_per_class
         self.toolbox = toolbox
         self.max_iters = max_iters
         self.uses_minibatches = uses_minibatches
@@ -78,11 +96,27 @@ class BatchHartigan2DClass(eqx.Module):
                 shutil.rmtree(diagnostic_output_dir)
             pathlib.Path(diagnostic_output_dir).mkdir(parents=True, exist_ok=True)
 
+        chunk_size = (
+            None
+            if self.chunk_size_per_class is None
+            else self.toolbox.n_classes * self.chunk_size_per_class
+        )
+
         print("Running Hartigan's algorithm for 2D classification...")
         if self.uses_minibatches:
             assert self.batch_size_per_class is not None
             subset_size = self.toolbox.n_classes * self.batch_size_per_class
-            subset_size = min(subset_size, len(relion_dataset))
+            # The pool holds two batches drawn without overlap, so a batch can
+            # be at most half the dataset.
+            max_subset_size = len(relion_dataset) // 2
+            if subset_size > max_subset_size:
+                print(
+                    f"Capping the minibatch at {max_subset_size} images "
+                    f"(requested {subset_size}): the pool holds two "
+                    f"non-overlapping batches, so a batch cannot exceed half of "
+                    f"the {len(relion_dataset)}-image dataset."
+                )
+                subset_size = max_subset_size
 
             phase1_carry, n_iters = _run_2dclass_hartigan_kmeans_minibatch(
                 key=key,
@@ -92,6 +126,7 @@ class BatchHartigan2DClass(eqx.Module):
                 whitening_filter=whitening_filter,
                 toolbox=self.toolbox,
                 max_iters=self.max_iters,
+                chunk_size=chunk_size,
                 diagnostic_output_dir=diagnostic_output_dir,
                 initial_carry=initial_carry,
                 start_iter=start_iter,
@@ -104,6 +139,7 @@ class BatchHartigan2DClass(eqx.Module):
                 whitening_filter=whitening_filter,
                 toolbox=self.toolbox,
                 max_iters=self.max_iters,
+                chunk_size=chunk_size,
                 diagnostic_output_dir=diagnostic_output_dir,
                 initial_carry=initial_carry,
                 start_iter=start_iter,
@@ -165,25 +201,27 @@ def _run_2dclass_hartigan_kmeans_minibatch(
     toolbox: Class2DToolbox,
     *,
     max_iters: int,
+    chunk_size: int | None,
     diagnostic_output_dir: str | None,
     initial_carry: Class2DCarry | None = None,
     start_iter: int = 0,
 ) -> tuple[Class2DCarry, int]:
     n_images = len(relion_dataset)
 
-    key_assign, key_init, key_temp, key_subset = jr.split(key, 4)
+    key_init, key_temp, key_subset = jr.split(key, 3)
     key_subset, subkey = jr.split(key_subset)
-    subset_indices = jr.choice(subkey, n_images, (subset_size,), replace=False)
+    retained_indices = np.asarray(
+        jr.choice(subkey, n_images, (subset_size,), replace=False)
+    )
 
-    print(subset_indices.shape)
-
-    data = toolbox.extract_data(
+    retained_data = toolbox.extract_data(
         relion_dataset=relion_dataset,
-        indices=subset_indices,
-        # downsample_box_size=32,
+        indices=retained_indices,
         downsample_box_size=target_box_size,
         whitening_filter=whitening_filter,
     )
+    data = retained_data
+    subset_indices = retained_indices
 
     if initial_carry is None:
         print("Initializing class averages...")
@@ -216,85 +254,60 @@ def _run_2dclass_hartigan_kmeans_minibatch(
     else:
         print("Continuing from a saved checkpoint...")
         carry = restart_carry_for_subset(
-            initial_carry["class_averages"], subset_indices, toolbox.n_classes
+            initial_carry["class_averages"],
+            subset_indices,
+            toolbox.n_classes,
+            class_populations=initial_carry["class_populations"],
         )
 
     n_iters = start_iter
 
-    # ordered_indices = jnp.arange(n_images)
-    # current_box_size = 32
-
     print("Running Hartigan iterations...")
-    for i in tqdm(range(max_iters - start_iter), desc="iter"):
-        # if i == max_iters // 2:
-        #     current_box_size = 64
-
-        #     data = toolbox.extract_data(
-        #         relion_dataset=relion_dataset,
-        #         indices=subset_indices,
-        #         downsample_box_size=current_box_size,
-        #         whitening_filter=whitening_filter,
-        #     )
-
-        #     carry = toolbox.average(
-        #         data=data,
-        #         carry=carry,
-        #         centers_rhs=True if toolbox.estimates_shifts else False,
-        #     )
-
-        # old_subset_indices = subset_indices
+    for _ in tqdm(range(max_iters - start_iter), desc="iter"):
+        # --- Draw a new batch, disjoint from the retained one ---------------- #
         key_subset, subkey = jr.split(key_subset)
-        subset_indices = jr.choice(
-            subkey,
-            n_images,
-            (subset_size,),
-            replace=False,
+        available = np.setdiff1d(np.arange(n_images), retained_indices)
+        new_indices = np.asarray(
+            jr.choice(subkey, available, (subset_size,), replace=False)
         )
-
-        # print("extracting data...")
-        data = toolbox.extract_data(
+        new_data = toolbox.extract_data(
             relion_dataset=relion_dataset,
-            indices=subset_indices,
-            # downsample_box_size=current_box_size,
+            indices=new_indices,
             downsample_box_size=target_box_size,
             whitening_filter=whitening_filter,
         )
 
-        # Restore the state of images that also appeared in the previous subset;
-        # genuinely new images start unassigned.
-        # carry = carry_over_subset_state(
-        #     carry,
-        #     old_subset_indices=old_subset_indices,
-        #     new_subset_indices=subset_indices,
-        #     n_images=n_images,
-        #     n_classes=toolbox.n_classes,
-        # )
+        # --- Build the pool: retained (assigned) ++ new (unassigned) --------- #
+        # The pool is what keeps the classes standing between chunks. Re-averaging
+        # over the new batch alone would leave a class emptied by the first chunk
+        # with no members, and an empty class is scored `+inf` forever.
+        pool_data = concat_class2d_data(retained_data, new_data)
+        pool_carry = append_unassigned_images(carry, new_indices, toolbox.n_classes)
 
-        # carry["assignments"] = jnp.full((subset_size,), -1, dtype=jnp.int32)
-        # `data` was re-extracted for a new subset, so the carry's per-image rows
-        # now refer to those particles.
-        carry["data_indices"] = jnp.asarray(subset_indices, dtype=jnp.int32)
-
-        carry = toolbox.assign(
-            data=data,
-            carry=carry,
-            method="b-lloyd",
-        )
-        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
-
-        # print("Running Hartigan's assignment...")
-        carry = toolbox.assign(
-            data=data,
-            carry=carry,
+        # --- Chunked Hartigan over the new rows only ------------------------- #
+        pool_carry = toolbox.assign(
+            data=pool_data,
+            carry=pool_carry,
             method="b-hartigan",
+            image_range=(subset_size, 2 * subset_size),
+            chunk_size=chunk_size,
         )
 
-        # print("Averaging class averages...")
-        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+        # --- The new batch becomes the retained batch ------------------------ #
+        retained_data = take_class2d_data(pool_data, subset_size, 2 * subset_size)
+        carry = take_carry_images(
+            pool_carry, subset_size, 2 * subset_size, toolbox.n_classes
+        )
+        retained_indices = new_indices
+
+        # Average over the new batch alone: the retained batch's poses were fit
+        # against the previous iteration's averages, so keeping it in the sum
+        # blurs the templates.
+        carry = toolbox.average(data=retained_data, carry=carry, centers_rhs=True)
 
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(
-                carry["class_averages"], mask=data["mask"]
+                carry["class_averages"], mask=retained_data["mask"]
             )
             plot_class_averages(
                 class_avgs_as_array,
@@ -313,17 +326,10 @@ def _run_2dclass_hartigan_kmeans_minibatch(
                 assignments=carry["assignments"],
                 angles=carry["angles"],
                 shifts=carry["shifts"],
-                subset_indices=subset_indices,
+                subset_indices=carry["data_indices"],
                 data_indices=carry["data_indices"],
             )
         n_iters += 1
-
-        # if jnp.all(carry["assignments"] == old_assignments):
-        #     break
-        # if i > 1 and jnp.all(carry["assignments"] == old_old_assignments):
-        #     break
-        # old_old_assignments = old_assignments.copy()
-        # old_assignments = carry["assignments"].copy()
 
     return carry, n_iters
 
@@ -336,6 +342,7 @@ def _run_2dclass_hartigan_kmeans_nobatch(
     toolbox: Class2DToolbox,
     *,
     max_iters: int,
+    chunk_size: int | None,
     diagnostic_output_dir: str | None,
     initial_carry: Class2DCarry | None = None,
     start_iter: int = 0,
@@ -410,10 +417,15 @@ def _run_2dclass_hartigan_kmeans_nobatch(
         #         centers_rhs=True if toolbox.estimates_shifts else False,
         #     )
 
+        # Chunked: at most `chunk_size` images move before the averages are
+        # recomputed, which is what stops every image from piling into the
+        # lightest class. The whole dataset is resident and assigned, so it backs
+        # the class averages itself -- no pool is needed here.
         carry = toolbox.assign(
             data=data,
             carry=carry,
             method="b-hartigan",
+            chunk_size=chunk_size,
         )
         carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
 

@@ -77,24 +77,39 @@ def restart_carry_for_subset(
     class_averages: Class2DAverage,
     subset_indices: Int[Array, " subset_size"],
     n_classes: int,
+    *,
+    class_populations: Int[Array, " n_classes"] | None = None,
 ) -> Class2DCarry:
-    """Carry for restarting a minibatch run: keep the learned ``class_averages``
-    but reset the per-image state to "unassigned" for a fresh subset.
+    """Carry for a fresh minibatch subset: keep the learned ``class_averages``
+    but reset the per-image state to "unassigned".
 
-    Only the class averages carry information across minibatch iterations; the
-    first ``b-lloyd`` assignment of each new subset rebuilds the per-image state
-    from them, so it is reset to ``-1`` here. ``subset_indices`` are the dataset
-    indices of the new subset, in the order they appear in the extracted data.
+    A new subset's rows refer to different particles, so the incoming
+    ``assignments``/``angles``/``shifts`` mean nothing for it and are reset to
+    ``-1`` and the identity pose. ``subset_indices`` are the dataset indices of
+    the new subset, in the order they appear in the extracted data. The caller is
+    responsible for producing per-image state again -- either a batched
+    assignment, or (for the batch-Hartigan minibatch loop) by letting the
+    unassigned rows be placed from scratch.
+
+    ``class_populations`` defaults to zeros, which is right only when the caller
+    rebuilds them before they are read. Pass the previous subset's populations
+    when the next assignment needs them: `b-hartigan` scores any class whose
+    population is zero as ``+inf`` so that an empty class is never selected, and
+    with *every* population zero every score is ``+inf`` and ``argmin`` silently
+    returns class 0 for every image. The populations describe the same subset the
+    ``class_averages`` do, so the two belong together.
     """
     subset_indices = jnp.asarray(subset_indices, dtype=jnp.int32)
     subset_size = subset_indices.shape[0]
+    if class_populations is None:
+        class_populations = jnp.zeros((n_classes,), dtype=jnp.int32)
     return Class2DCarry(
         class_averages=class_averages,
         data_indices=subset_indices,
         assignments=jnp.full((subset_size,), -1, dtype=jnp.int32),
         angles=jnp.zeros((subset_size,), dtype=float),
         shifts=jnp.zeros((subset_size, 2), dtype=float),
-        class_populations=jnp.zeros((n_classes,), dtype=jnp.int32),
+        class_populations=class_populations,
     )
 
 

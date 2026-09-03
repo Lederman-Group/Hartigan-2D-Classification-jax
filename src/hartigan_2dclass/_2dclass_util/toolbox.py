@@ -246,16 +246,25 @@ class Class2DToolbox(eqx.Module):
         key: PRNGKeyArray | None = None,
         uncertainty: float = 0.0,
         image_range: tuple[int, int] | None = None,
+        chunk_size: int | None = None,
     ) -> Class2DCarry:
         """Assign images to classes with `method`.
 
-        `image_range` restricts an `on-hartigan` sweep to rows `[start, stop)` of
-        `data`, leaving the rest of the pool assigned as-is; it is only meaningful
-        for that method.
+        `image_range` restricts the sweep to rows `[start, stop)` of `data`,
+        leaving the rest of the pool assigned as-is. `chunk_size` makes
+        `b-hartigan` assign that range in chunks, re-averaging after each one
+        (`chunk_size=1` is online Hartigan, `None` is a single unstable batch --
+        see `_compute_batch_hartigan_assignments`). Both are only meaningful for
+        the Hartigan methods.
         """
-        if image_range is not None and method != "on-hartigan":
+        if image_range is not None and method not in ("on-hartigan", "b-hartigan"):
             raise ValueError(
-                f"`image_range` is only supported by 'on-hartigan', not {method!r}."
+                "`image_range` is only supported by 'on-hartigan' and 'b-hartigan', "
+                f"not {method!r}."
+            )
+        if chunk_size is not None and method != "b-hartigan":
+            raise ValueError(
+                f"`chunk_size` is only supported by 'b-hartigan', not {method!r}."
             )
         if method == "b-lloyd":
             carry = self.assignment_tool["batch_lloyd"](
@@ -273,11 +282,14 @@ class Class2DToolbox(eqx.Module):
                 data=data,
                 carry=carry,
                 rotation_options=self.rotation_options,
+                averaging_tool=self.averaging_tool,
                 key=key,
                 uncertainty=uncertainty,
                 n_images_in_parallel=self.compute_settings["n_images_in_parallel"],
                 n_classes_in_parallel=self.compute_settings["n_classes_in_parallel"],
                 n_angles_in_parallel=self.compute_settings["n_angles_in_parallel"],
+                chunk_size=chunk_size,
+                image_range=image_range,
             )
         elif method == "on-lloyd":
             carry = self.assignment_tool["online_lloyd"](
