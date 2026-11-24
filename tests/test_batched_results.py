@@ -208,6 +208,7 @@ def test_streamed_build_matches_all_at_once(
         N_CLASSES,
         batch_size=3,
         n_images_in_parallel=N_IN_PARALLEL,
+        computes_whitening_filter=False,
         show_progress=False,
         **_mode_kwargs(mode, csparc_path, solution_path, labels),
     )
@@ -240,6 +241,7 @@ def test_batch_size_does_not_change_the_result(
         labels=labels,
         batch_size=batch_size,
         n_images_in_parallel=N_IN_PARALLEL,
+        computes_whitening_filter=False,
         show_progress=False,
     )
     assert int(streamed["class_populations"].sum()) == N_IMAGES
