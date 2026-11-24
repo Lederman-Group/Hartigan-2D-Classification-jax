@@ -4,14 +4,15 @@
 ## Summary
 
 
-`hartigan_2dclass` reads a RELION STAR file and its particle stacks. It also includes a simulator
-that writes synthetic datasets in the same RELION format.
 
 This repository is our earlier JAX implementation. The paper results were obtained with
 [hr2d](https://github.com/DSilva27/hartigan_2dclass), a PyTorch program that combines the Hartigan
 model from this repository with tools and strategies adapted from RELION.
 
-This repository contains a more "pure" version of the implementation of Hartigan 2D Classification, using nearest neighbor interpolation for rotations by default and no frequency marching. Although running the algorithm fully online is possible, it might take several hours per iteration for large dataset. For a more functional implementation please use [hr2d](https://github.com/DSilva27/hartigan_2dclass).
+As with HR2D, `hartigan_2dclass` reads a RELION STAR file and its particle stacks. It also includes a simulator
+that writes synthetic datasets in the same RELION format.
+
+This repository contains a more "pure" version of the implementation of Hartigan 2D Classification, using nearest neighbor interpolation for rotations by default, and no frequency marching. Although running the algorithm fully online is possible, it might take several hours per iteration for large datasets. For a more functional implementation please use [hr2d](https://github.com/DSilva27/hartigan_2dclass).
 
 ## Installation
 
@@ -111,7 +112,7 @@ If you use `hartigan_2dclass`, please cite our paper:
 
 ```bibtex
 @unpublished{hr2d,
-  title  = {A greedy approach to cryo-EM 2D classification},
+  title  = {The Case for Greed in Cryo-EM 2D Classification},
   author = {Silva-S{\'a}nchez, David and Yadgar, Roey and Lederman, Roy R.},
   note   = {Under review},
   year   = {2026},
