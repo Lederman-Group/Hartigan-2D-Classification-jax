@@ -20,7 +20,7 @@ from pydantic import (
     PositiveInt,
 )
 
-from ..commands_utils._dataset_simulation_utils import (
+from ._dataset_simulation_utils import (
     simulate_relion_dataset,
 )
 
@@ -55,15 +55,41 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
     )
 
     # Pose
-    offset_x_in_angstroms: Union[float, List[float]] = Field(
-        0.0, description="Offset in x direction in Angstroms."
+    offset_x_box_fraction: Union[float, List[float]] = Field(
+        [-0.2, 0.2], description="Offset in x direction as a fraction of the box size."
     )
-    offset_y_in_angstroms: Union[float, List[float]] = Field(
-        0.0, description="Offset in y direction in Angstroms."
+    offset_y_box_fraction: Union[float, List[float]] = Field(
+        [-0.2, 0.2], description="Offset in y direction as a fraction of the box size."
     )
     removes_in_plane_rotation: bool = Field(
         False,
         description="If True, removes the in-plane rotation from the pose.",
+    )
+    rotation_distribution: Literal["uniform", "non-uniform"] = Field(
+        "uniform",
+        description="'uniform' samples rotations uniformly over SO(3). 'non-uniform' "
+        "samples a mixture: with probability vmf_alpha the viewing direction is "
+        "concentrated around vmf_mu (von Mises-Fisher-like, concentration vmf_kappa, "
+        "uniform in-plane angle), otherwise the rotation is uniform.",
+    )
+    vmf_mu: List[float] = Field(
+        [0.0, 0.0, 1.0],
+        min_length=3,
+        max_length=3,
+        description="'non-uniform' only. Preferred viewing direction (3-vector, "
+        "normalized internally).",
+    )
+    vmf_kappa: PositiveFloat = Field(
+        10.0,
+        description="'non-uniform' only. Concentration around vmf_mu; larger is "
+        "tighter.",
+    )
+    vmf_alpha: float = Field(
+        0.5,
+        ge=0.0,
+        le=1.0,
+        description="'non-uniform' only. Fraction of images drawn from the "
+        "concentrated component; the rest are uniform.",
     )
     applies_noise: bool = Field(
         True,
@@ -76,13 +102,13 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
 
     # Transfer Theory
     defocus_in_angstroms: Union[PositiveFloat, List[PositiveFloat]] = Field(
-        0.0, description="Defocus in Angstroms."
+        [6725, 29000], description="Defocus in Angstroms."
     )
     astigmatism_in_angstroms: Union[float, List[float]] = Field(
-        0.0, description="Astigmatism in Angstroms."
+        [0.0, 1645], description="Astigmatism in Angstroms."
     )
     astigmatism_angle_in_degrees: Union[float, List[float]] = Field(
-        0.0, description="Astigmatism angle in degrees."
+        [-90.0, 90.0], description="Astigmatism angle in degrees."
     )
     phase_shift: Union[float, List[float]] = Field(
         0.0, description="Phase shift in radians."
@@ -132,16 +158,16 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
     )
     overwrite: bool = Field(False, description="Overwrite existing files if True.")
 
-    @field_serializer("offset_x_in_angstroms")
-    def serialize_offset_x_in_angstroms(self, v):
+    @field_serializer("offset_x_box_fraction")
+    def serialize_offset_x_box_fraction(self, v):
         if isinstance(v, float):
             v = jnp.array([v, v])
         else:
             v = jnp.array(v)
         return v
 
-    @field_serializer("offset_y_in_angstroms")
-    def serialize_offset_y_in_angstroms(self, v):
+    @field_serializer("offset_y_box_fraction")
+    def serialize_offset_y_box_fraction(self, v):
         if isinstance(v, float):
             v = jnp.array([v, v])
         else:

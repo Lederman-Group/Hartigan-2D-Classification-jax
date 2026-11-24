@@ -1,387 +1,454 @@
 #!/usr/bin/env python3
 """
-Run 2D classification on a RELION particle dataset using both Lloyd and
-Hartigan k-means algorithms on the same data. Saves class averages, per-image
-assignments, final in-plane angles, and a log file with comparison metrics.
+Run 2D classification on a RELION particle stack.
 
-Output layout::
+Inputs are read from a YAML config file and validated with pydantic. Any field
+can be overridden on the command line: top-level fields have a matching
+``--<field>`` flag, and nested option-group fields can be set with a repeatable
+``--set section.key=value`` (values are parsed as YAML scalars).
 
-    output_dir/
-    ├── lloyd/
-    │   ├── class_averages.npy    # (n_classes, H, W), real-space
-    │   ├── assignments.npy       # (n_images,), int — cluster index per image
-    │   ├── angles.npy            # (n_images, n_classes), float —
-                                    best angle per image per class
-    │   ├── populations.npy       # (n_classes,), int — particles per class
-    │   └── recon_errors.npy      # (n_images,), float — per-image reconstruction error
-    ├── hartigan/
-    │   ├── class_averages.npy
-    │   ├── assignments.npy
-    │   ├── angles.npy
-    │   ├── populations.npy
-    │   └── recon_errors.npy
-    ├── <config_basename>.yaml    # copy of the input config
-    └── YYYY-MM-DD-HH.log        # run log with all metrics
+The clustering method is chosen with ``method`` (or ``--method``):
+
+    b-lloyd      batch Lloyd            (Lloyd2DClass)
+    on-hartigan  online Hartigan       (Hartigan2DClass)
+    b-hartigan   batch Hartigan        (BatchHartigan2DClass)
 """
 
 import argparse
-import datetime
 import logging
-import shutil
-import sys
-from pathlib import Path
-from typing import Optional
+import pathlib
+import re
+from typing import Any, Optional
 from typing_extensions import Literal
 
-import cryojax.ndimage as cxim
-import equinox as eqx
+import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import yaml
-from cryospax import RelionParticleDataset, RelionParticleParameterFile
-from pydantic import BaseModel, Field, PositiveInt
-
-from hartigan_2dclass.class2d import Hartigan2DClass, Lloyd2DClass
-from hartigan_2dclass.grid_search import FourierSpaceHierarchicalAngleSearch
-from hartigan_2dclass.metrics import (
-    adjusted_rand_index,
-    compute_recon_errors,
-    mean_pairwise_ncc,
-    n_sparse_classes,
-    normalized_mutual_info,
-    population_entropy,
+from cryospax import RelionParticleDataset
+from pydantic import (
+    BaseModel,
+    Field,
+    NonNegativeInt,
+    PositiveFloat,
+    PositiveInt,
 )
 
-from ..operators import FourierMask
+from hartigan_2dclass import (
+    BatchHartigan2DClass,
+    Class2DToolbox,
+    Hartigan2DClass,
+    Lloyd2DClass,
+)
 
 
-# ---------------------------------------------------------------------------
-# Configuration schema
-# ---------------------------------------------------------------------------
+# Map the user-facing method name to the fit class that implements it.
+METHOD_TO_CLASS = {
+    "b-lloyd": Lloyd2DClass,
+    "on-hartigan": Hartigan2DClass,
+    "b-hartigan": BatchHartigan2DClass,
+}
+Method = Literal["b-lloyd", "on-hartigan", "b-hartigan"]
 
 
-class Class2DConfig(BaseModel, extra="forbid"):
-    """Parameters for running 2D classification with Lloyd and Hartigan."""
+# --------------------------------------------------------------------------- #
+# Nested option groups (mirror the arguments of Class2DToolbox).
+# --------------------------------------------------------------------------- #
+class SE3GridSearchOptions(BaseModel, extra="forbid"):
+    """Options for the hierarchical SE(3) grid search."""
 
-    # --- Data ---
-    path_to_dataset: Path = Field(
-        description="Path to the RELION project directory that contains the star file."
+    shift_search_range_in_A: float = Field(
+        20.0, description="Half-width of the shift search range (Angstroms)."
     )
-    starfile_name: str = Field(
-        "particles.star",
-        description="Name of the RELION star file inside path_to_dataset.",
+    base_res: PositiveInt = Field(2, description="Base angular resolution level.")
+    n_rounds: PositiveInt = Field(5, description="Number of refinement rounds.")
+    n_candidates: PositiveInt = Field(
+        6, description="Number of candidates carried between rounds."
     )
 
-    # --- Classification ---
-    n_classes: PositiveInt = Field(10, description="Number of 2D classes.")
-    max_iters: PositiveInt = Field(100, description="Maximum number of iterations.")
-    batch_size_per_class: PositiveInt = Field(
-        100, description="Particles per class used to build the working subset."
-    )
+
+class ComputeOptions(BaseModel, extra="forbid"):
+    """Parallelism / batching knobs for the compute kernels."""
+
     n_images_in_parallel: PositiveInt = Field(
-        100, description="Number of images processed in parallel by JAX."
+        200, description="Number of images processed in parallel."
     )
-    init_method: Literal["random partition", "random centers", "kmeans++"] = Field(
-        "random partition", description="Initialization strategy for k-means."
+    n_classes_in_parallel: PositiveInt = Field(
+        2, description="Number of classes processed in parallel."
     )
-    rng_seed: int = Field(42, description="Random seed for reproducibility.")
-
-    # --- Mask ---
-    mask_radius: Optional[PositiveInt] = Field(
-        None,
-        description=(
-            "Radius of the circular cosine mask in pixels. " "Defaults to box_size // 2."
-        ),
-    )
-    mask_rolloff_width: float = Field(
-        1.0, description="Rolloff width (in pixels) for the cosine mask taper."
+    n_angles_in_parallel: PositiveInt = Field(
+        6, description="Number of angles processed in parallel."
     )
 
-    # --- Output ---
-    output_dir: Path = Field(description="Directory to write all outputs into.")
+
+class PreprocessingOptions(BaseModel, extra="forbid"):
+    """Dataset preprocessing / windowing options."""
+
+    centers_particles: bool = Field(
+        False, description="If True, center particles during preprocessing."
+    )
+    padding_factor: PositiveFloat = Field(
+        2.0, description="Padding factor applied to the box."
+    )
+    window_dataset: bool = Field(
+        True, description="If True, apply a soft real-space window to the images."
+    )
+    window_inner_radius: PositiveFloat = Field(
+        0.85, description="Inner radius of the windowing mask (box fraction)."
+    )
+    window_outer_radius: PositiveFloat = Field(
+        0.95, description="Outer radius of the windowing mask (box fraction)."
+    )
+
+
+class RotationOptions(BaseModel, extra="forbid"):
+    """Interpolation options for image rotation."""
+
+    order: Literal[0, 1] = Field(0, description="Interpolation order (0 or 1).")
+    mode: Literal["constant", "nearest", "wrap", "reflect", "mirror"] = Field(
+        "wrap", description="Boundary handling mode."
+    )
+    cval: float = Field(0.0, description="Fill value for 'constant' mode.")
+
+
+class MaskOptions(BaseModel, extra="forbid"):
+    """Circular mask options."""
+
+    radius_fraction: PositiveFloat = Field(
+        0.5, description="Mask radius as a fraction of the box size."
+    )
+    rolloff_width: PositiveFloat = Field(1.0, description="Width of the mask rolloff.")
+
+
+# --------------------------------------------------------------------------- #
+# Top-level config.
+# --------------------------------------------------------------------------- #
+class Run2DClassificationConfig(BaseModel, extra="forbid"):
+    """Parameters for a 2D classification run."""
+
+    # Method
+    method: Method = Field(
+        description="Clustering method: 'b-lloyd', 'on-hartigan', or 'b-hartigan'."
+    )
+
+    # I/O -- dataset
+    path_to_starfile: pathlib.Path = Field(
+        description="Path to the RELION particle star file."
+    )
+    path_to_relion_project: pathlib.Path = Field(
+        description="Path to the RELION project directory (holds the .mrcs)."
+    )
+
+    # I/O -- output
+    diagnostic_output_dir: pathlib.Path = Field(
+        description="Directory where diagnostic plots and the final solution are written."
+    )
     overwrite: bool = Field(
-        False, description="Allow overwriting an existing output_dir."
+        False,
+        description="If False, refuse to run when the output directory exists and is "
+        "not empty.",
     )
 
+    # Clustering setup
+    n_classes: PositiveInt = Field(50, description="Number of classes.")
+    downsample_box_size: Optional[PositiveInt] = Field(
+        64, description="Box size to downsample images to (None for no downsampling)."
+    )
+    max_iters: PositiveInt = Field(20, description="Maximum number of iterations.")
+    uses_minibatches: bool = Field(
+        True,
+        description="If True, run on minibatches of n_classes * batch_size_per_class.",
+    )
+    batch_size_per_class: Optional[PositiveInt] = Field(
+        100,
+        description="Minibatch size per class. Required when uses_minibatches is True.",
+    )
+    chunk_size_per_class: Optional[PositiveInt] = Field(
+        1,
+        description="'b-hartigan' only. Assign the batch in chunks of n_classes * "
+        "chunk_size_per_class images, re-averaging after each chunk. This is a "
+        "stability knob: the Hartigan score is a single-point quantity, so a whole "
+        "batch assigned against fixed averages collapses into the lightest class. "
+        "1 is closest to online Hartigan; None reproduces that unstable single-shot "
+        "batch.",
+    )
+    n_inner_iters: NonNegativeInt = Field(
+        0, description="'on-hartigan' only. Number of inner iterations per minibatch."
+    )
+    rng_seed: NonNegativeInt = Field(0, description="Seed for the JAX PRNG key.")
 
-# ---------------------------------------------------------------------------
-# CTF computation (mirrors the notebook helper)
-# ---------------------------------------------------------------------------
-
-
-@eqx.filter_vmap(in_axes=(eqx.if_array(0), None))
-def _compute_ctf(transfer_theory, image_config):
-    frequency_grid = image_config.get_frequency_grid(physical=True, full=True)
-    return transfer_theory.ctf(
-        frequency_grid,
-        wavelength_in_angstroms=image_config.wavelength_in_angstroms,
-        phase_shift=transfer_theory.phase_shift,
-        amplitude_contrast_ratio=transfer_theory.amplitude_contrast_ratio,
-        outputs_exp=False,
+    # Restart
+    resume: bool = Field(
+        False,
+        description="Resume the job in diagnostic_output_dir: load the latest "
+        "'*_quantities.npz' checkpoint found there and run only the remaining "
+        "iterations, appending to that directory in place. Enable from the command "
+        "line with --continue. If no checkpoint is found, the job runs from scratch.",
     )
 
+    # Whitening filter
+    whitening_filter_path: Optional[pathlib.Path] = Field(
+        default=None,
+        description="Path to a .npy whitening filter. Loaded if it exists; the compute "
+        "target when compute_whitening_filter is True.",
+    )
+    compute_whitening_filter: bool = Field(
+        False,
+        description="If True, compute the whitening filter and save it to "
+        "whitening_filter_path (which must be set) before running.",
+    )
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+    # Numerics
+    enable_x64: bool = Field(
+        False,
+        description="If True, enable JAX double precision. Recommended for the online "
+        "methods, whose incremental averaging is unstable in float32.",
+    )
+
+    # Option groups (forwarded to Class2DToolbox)
+    se3_grid_search_options: SE3GridSearchOptions = Field(
+        default_factory=SE3GridSearchOptions
+    )
+    compute_options: ComputeOptions = Field(default_factory=ComputeOptions)
+    preprocessing_options: PreprocessingOptions = Field(
+        default_factory=PreprocessingOptions
+    )
+    rotation_options: RotationOptions = Field(default_factory=RotationOptions)
+    mask_options: MaskOptions = Field(default_factory=MaskOptions)
+
+    def model_post_init(self, __context) -> None:
+        if self.uses_minibatches and self.batch_size_per_class is None:
+            raise ValueError(
+                "batch_size_per_class must be set when uses_minibatches is True."
+            )
+        if self.compute_whitening_filter and self.whitening_filter_path is None:
+            raise ValueError(
+                "whitening_filter_path must be set when compute_whitening_filter is True."
+            )
 
 
-def _mkbasedir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-
-
-def _setup_logger(log_path: Path) -> logging.Logger:
-    logger = logging.getLogger("run_2d_classification")
-    logger.setLevel(logging.INFO)
-    fmt = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
-    fh = logging.FileHandler(log_path, mode="a")
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(fmt)
-    logger.addHandler(sh)
-    return logger
-
-
-# ---------------------------------------------------------------------------
-# Main logic
-# ---------------------------------------------------------------------------
-
-
+# --------------------------------------------------------------------------- #
+# CLI plumbing.
+# --------------------------------------------------------------------------- #
 def add_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
-        "--config",
-        type=str,
-        required=True,
-        help="Path to a YAML config file (see --help epilog for schema).",
+        "--config", type=str, default=None, help="Path to the config (yaml) file."
     )
+    parser.add_argument(
+        "--set",
+        dest="overrides",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Override a config field, e.g. --set se3_grid_search_options.n_rounds=3. "
+        "Repeatable. Values are parsed as YAML scalars.",
+    )
+    parser.add_argument(
+        "--continue",
+        dest="do_continue",
+        action="store_true",
+        help="Resume the job in diagnostic_output_dir from its latest checkpoint "
+        "(equivalent to resume: true). If absent, the job runs from scratch.",
+    )
+    # One flag per top-level field so any scalar can be overridden directly.
+    for name, field in Run2DClassificationConfig.model_fields.items():
+        parser.add_argument(
+            f"--{name}",
+            dest=name,
+            type=str,
+            default=None,
+            help=field.description,
+        )
     return parser
 
 
-def main(args) -> None:
-    # --- Load and validate config ---
-    with open(args.config, "r") as f:
-        config = Class2DConfig(**yaml.safe_load(f))
+def _set_nested(d: dict, dotted_key: str, value: Any) -> None:
+    """Set d[a][b][c] = value for dotted_key 'a.b.c', creating dicts as needed."""
+    keys = dotted_key.split(".")
+    node = d
+    for key in keys[:-1]:
+        node = node.setdefault(key, {})
+        if not isinstance(node, dict):
+            raise ValueError(f"Cannot set '{dotted_key}': '{key}' is not a section.")
+    node[keys[-1]] = value
 
-    output_dir = config.output_dir
-    if output_dir.exists() and not config.overwrite:
-        raise FileExistsError(
-            f"Output directory '{output_dir}' already exists. "
-            "Set overwrite: true in the config to allow overwriting."
-        )
 
-    lloyd_dir = output_dir / "lloyd"
-    hartigan_dir = output_dir / "hartigan"
-    for d in (output_dir, lloyd_dir, hartigan_dir):
-        _mkbasedir(d)
+def _apply_overrides(config_dict: dict, args: argparse.Namespace) -> dict:
+    # Top-level named flags.
+    for name in Run2DClassificationConfig.model_fields:
+        raw = getattr(args, name, None)
+        if raw is not None:
+            config_dict[name] = yaml.safe_load(raw)
+    # Nested --set overrides.
+    for item in args.overrides:
+        if "=" not in item:
+            raise ValueError(f"Invalid override '{item}', expected KEY=VALUE.")
+        key, raw = item.split("=", 1)
+        _set_nested(config_dict, key.strip(), yaml.safe_load(raw))
+    # --continue is a convenience flag for resume: true (only forces it on).
+    if getattr(args, "do_continue", False):
+        config_dict["resume"] = True
+    return config_dict
 
-    # --- Logging ---
-    log_name = datetime.datetime.now().strftime("%Y-%m-%d-%H") + ".log"
-    logger = _setup_logger(output_dir / log_name)
 
-    shutil.copy(args.config, output_dir / Path(args.config).name)
-    logger.info("Config copied to %s", output_dir / Path(args.config).name)
+_CHECKPOINT_RE = re.compile(r"it_(\d+)_quantities\.npz$")
 
-    # --- Load dataset ---
-    star_path = config.path_to_dataset / config.starfile_name
-    logger.info("Loading dataset from %s", star_path)
 
-    parameter_file = RelionParticleParameterFile(
-        str(star_path),
-        options={"broadcasts_image_config": False},
+def _find_latest_checkpoint(
+    output_dir: pathlib.Path,
+) -> Optional[tuple[pathlib.Path, int]]:
+    """Return (path, iteration_index) of the highest-numbered ``*it_N_quantities.npz``
+    checkpoint in ``output_dir``, or None if there is none."""
+    if not output_dir.exists():
+        return None
+    best: Optional[tuple[pathlib.Path, int]] = None
+    for path in output_dir.glob("*it_*_quantities.npz"):
+        match = _CHECKPOINT_RE.search(path.name)
+        if match is None:
+            continue
+        index = int(match.group(1))
+        if best is None or index > best[1]:
+            best = (path, index)
+    return best
+
+
+# --------------------------------------------------------------------------- #
+# Main.
+# --------------------------------------------------------------------------- #
+def main(args: argparse.Namespace) -> None:
+    config_dict: dict = {}
+    if args.config is not None:
+        with open(args.config, "r") as f:
+            config_dict = yaml.safe_load(f) or {}
+    config_dict = _apply_overrides(config_dict, args)
+    config = Run2DClassificationConfig(**config_dict)
+
+    if config.enable_x64:
+        jax.config.update("jax_enable_x64", True)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
-    relion_dataset = RelionParticleDataset(
-        parameter_file,
-        path_to_relion_project=str(config.path_to_dataset),
-    )
-    image_config = parameter_file[0]["image_config"]
+    output_dir = config.diagnostic_output_dir
 
-    coordinate_grid = image_config.get_coordinate_grid(physical=False)
-    frequency_grid = image_config.get_frequency_grid(physical=False, full=True)
+    # Resume: locate the latest checkpoint in the output directory and continue
+    # from it, running only the remaining iterations in place.
+    continue_from: Optional[pathlib.Path] = None
+    start_iter = 0
+    if config.resume:
+        checkpoint = _find_latest_checkpoint(output_dir)
+        if checkpoint is None:
+            logging.warning(
+                "--continue requested but no '*_quantities.npz' checkpoint was found "
+                "in %s; running from scratch.",
+                output_dir,
+            )
+        else:
+            continue_from, last_iter = checkpoint
+            start_iter = last_iter + 1
+            logging.info(
+                "Continuing job in %s from %s (last completed iteration %d); "
+                "running iterations %d..%d.",
+                output_dir,
+                continue_from.name,
+                last_iter,
+                start_iter,
+                config.max_iters - 1,
+            )
+            if start_iter >= config.max_iters:
+                logging.warning(
+                    "Checkpoint is already at iteration %d and max_iters=%d, so no "
+                    "further iterations will run; only the final class averages are "
+                    "recomputed. Increase max_iters to iterate more.",
+                    last_iter,
+                    config.max_iters,
+                )
 
-    mask_radius = config.mask_radius or (coordinate_grid.shape[0] // 2)
-    mask_operator = FourierMask(
-        cxim.CircularCosineMask(
-            coordinate_grid,
-            radius=mask_radius,
-            rolloff_width=config.mask_rolloff_width,
-        ).get()
-    )
-    logger.info(
-        "Mask: circular cosine, radius=%d px, rolloff=%.1f",
-        mask_radius,
-        config.mask_rolloff_width,
-    )
+    # On a fresh run (not resuming) guard against clobbering a non-empty directory.
+    if start_iter == 0:
+        if output_dir.exists() and any(output_dir.iterdir()) and not config.overwrite:
+            raise FileExistsError(
+                f"Output directory {output_dir} already exists and is not empty. "
+                "Set overwrite=True to overwrite, or pass --continue to resume it."
+            )
 
-    logger.info("Loading images and computing CTFs ...")
-    relion_stack = relion_dataset[:]
-    images = jnp.asarray(relion_stack["images"])
-    transfer_theory = relion_stack["parameters"]["transfer_theory"]
-    ctfs = _compute_ctf(transfer_theory, image_config)
-    logger.info(
-        "Loaded %d images, box size %dx%d",
-        images.shape[0],
-        images.shape[1],
-        images.shape[2],
-    )
-
-    # Pre-compute Fourier-space images once; reused for reconstruction errors
-    images_fft = cxim.fftn(images, axes=(-2, -1))
-
-    # --- Build classifiers ---
-    key = jr.key(config.rng_seed)
-
-    angle_grid_search = FourierSpaceHierarchicalAngleSearch(
-        frequency_grid=frequency_grid,
-        mask_operator=mask_operator,
-    )
-
-    fit_kwargs = dict(
-        images=images,
-        ctfs=ctfs,
-        mask_operator=mask_operator,
-        image_config=image_config,
-        init_method=config.init_method,
-        n_images_in_parallel=config.n_images_in_parallel,
+    # Dataset.
+    logging.info("Loading dataset from %s", config.path_to_starfile)
+    relion_dataset = RelionParticleDataset.load(
+        path_to_starfile=config.path_to_starfile,
+        path_to_relion_project=config.path_to_relion_project,
     )
 
-    common_kwargs = dict(
-        max_iters=config.max_iters,
-        batch_size_per_class=config.batch_size_per_class,
+    # Toolbox.
+    toolbox = Class2DToolbox(
         n_classes=config.n_classes,
-        angle_grid_search=angle_grid_search,
+        se3_grid_search_options=config.se3_grid_search_options.model_dump(),
+        compute_options=config.compute_options.model_dump(),
+        preprocessing_options=config.preprocessing_options.model_dump(),
+        rotation_options=config.rotation_options.model_dump(),
+        mask_options=config.mask_options.model_dump(),
     )
 
-    # --- Lloyd ---
-    logger.info(
-        "Running Lloyd 2D classification " "(n_classes=%d, max_iters=%d, init=%s) ...",
-        config.n_classes,
-        config.max_iters,
-        config.init_method,
-    )
-    centroids_lloyd, assignments_lloyd, n_iters_lloyd, angles_lloyd = Lloyd2DClass(
-        **common_kwargs
-    ).fit(key=key, **fit_kwargs)
-    logger.info("Lloyd converged in %d iterations.", n_iters_lloyd)
+    # Whitening filter: load if present, else optionally compute + save, else None.
+    whitening_filter = None
+    wf_path = config.whitening_filter_path
+    if config.compute_whitening_filter:
+        assert wf_path is not None  # enforced by model_post_init
+        logging.info("Computing whitening filter...")
+        whitening_filter = jnp.asarray(toolbox.compute_whitening_filter(relion_dataset))
+        np.save(wf_path, np.asarray(whitening_filter))
+        logging.info("Whitening filter saved to %s", wf_path)
+    elif wf_path is not None:
+        if not wf_path.exists():
+            raise FileNotFoundError(
+                f"whitening_filter_path {wf_path} does not exist. Set "
+                "compute_whitening_filter=True to compute it."
+            )
+        logging.info("Loading whitening filter from %s", wf_path)
+        whitening_filter = jnp.asarray(np.load(wf_path))
 
-    # --- Hartigan ---
-    logger.info(
-        "Running Hartigan 2D classification " "(n_classes=%d, max_iters=%d, init=%s) ...",
-        config.n_classes,
-        config.max_iters,
-        config.init_method,
-    )
-    centroids_hartigan, assignments_hartigan, n_iters_hartigan, angles_hartigan = (
-        Hartigan2DClass(**common_kwargs).fit(key=key, **fit_kwargs)
-    )
-    logger.info("Hartigan converged in %d iterations.", n_iters_hartigan)
-
-    # --- Convert to numpy ---
-    assignments_lloyd_np = np.array(assignments_lloyd)
-    assignments_hartigan_np = np.array(assignments_hartigan)
-    centroids_lloyd_np = np.array(centroids_lloyd)
-    centroids_hartigan_np = np.array(centroids_hartigan)
-    angles_lloyd_np = np.array(angles_lloyd)
-    angles_hartigan_np = np.array(angles_hartigan)
-
-    # --- Populations ---
-    populations_lloyd = np.array(
-        jnp.bincount(assignments_lloyd, minlength=config.n_classes)
-    )
-    populations_hartigan = np.array(
-        jnp.bincount(assignments_hartigan, minlength=config.n_classes)
-    )
-    logger.info("Lloyd    populations: %s", populations_lloyd.tolist())
-    logger.info("Hartigan populations: %s", populations_hartigan.tolist())
-
-    # --- Metrics ---
-    logger.info("--- Metrics ---")
-
-    # NMI and ARI (agreement between the two methods)
-    nmi = normalized_mutual_info(assignments_lloyd_np, assignments_hartigan_np)
-    ari = adjusted_rand_index(assignments_lloyd_np, assignments_hartigan_np)
-    logger.info("NMI (Lloyd vs Hartigan): %.6f", nmi)
-    logger.info("ARI (Lloyd vs Hartigan): %.6f", ari)
-
-    # Population entropy (per method)
-    entropy_lloyd = population_entropy(populations_lloyd)
-    entropy_hartigan = population_entropy(populations_hartigan)
-    logger.info("Population entropy — Lloyd:    %.6f nats", entropy_lloyd)
-    logger.info("Population entropy — Hartigan: %.6f nats", entropy_hartigan)
-
-    # Empty / near-empty classes (< 1% of total particles)
-    n_empty_lloyd = n_sparse_classes(populations_lloyd)
-    n_empty_hartigan = n_sparse_classes(populations_hartigan)
-    logger.info(
-        "Classes with < 1%% of particles — Lloyd: %d, Hartigan: %d",
-        n_empty_lloyd,
-        n_empty_hartigan,
+    # Build and run the classifier.
+    # `chunk_size_per_class` only exists on the batch-Hartigan solver, and
+    # `n_inner_iters` only on the online-Hartigan solver.
+    method_kwargs = {}
+    if config.method == "b-hartigan":
+        method_kwargs = dict(chunk_size_per_class=config.chunk_size_per_class)
+    elif config.method == "on-hartigan":
+        method_kwargs = dict(n_inner_iters=config.n_inner_iters)
+    class2d = METHOD_TO_CLASS[config.method](
+        max_iters=config.max_iters,
+        toolbox=toolbox,
+        uses_minibatches=config.uses_minibatches,
+        batch_size_per_class=config.batch_size_per_class,
+        **method_kwargs,
     )
 
-    # Mean pairwise NCC between class averages (per method)
-    ncc_lloyd = mean_pairwise_ncc(centroids_lloyd_np)
-    ncc_hartigan = mean_pairwise_ncc(centroids_hartigan_np)
-    logger.info("Mean pairwise class NCC — Lloyd:    %.6f", ncc_lloyd)
-    logger.info("Mean pairwise class NCC — Hartigan: %.6f", ncc_hartigan)
-
-    # Intra-class reconstruction error (per image, then summarised)
-    logger.info("Computing reconstruction errors ...")
-    centroids_lloyd_fft = cxim.fftn(jnp.array(centroids_lloyd_np), axes=(-2, -1))
-    centroids_hartigan_fft = cxim.fftn(jnp.array(centroids_hartigan_np), axes=(-2, -1))
-
-    recon_errors_lloyd = np.array(
-        compute_recon_errors(
-            images_fft,
-            ctfs,
-            centroids_lloyd_fft,
-            assignments_lloyd,
-            angles_lloyd,
-            mask_operator,
-            frequency_grid,
-            config.n_images_in_parallel,
-        )
-    )
-    recon_errors_hartigan = np.array(
-        compute_recon_errors(
-            images_fft,
-            ctfs,
-            centroids_hartigan_fft,
-            assignments_hartigan,
-            angles_hartigan,
-            mask_operator,
-            frequency_grid,
-            config.n_images_in_parallel,
-        )
-    )
-    logger.info("Mean reconstruction error — Lloyd:    %.6e", recon_errors_lloyd.mean())
-    logger.info(
-        "Mean reconstruction error — Hartigan: %.6e", recon_errors_hartigan.mean()
+    logging.info("Running 2D classification with method '%s'...", config.method)
+    class2d.fit(
+        jr.key(config.rng_seed),
+        relion_dataset=relion_dataset,
+        downsample_box_size=config.downsample_box_size,
+        whitening_filter=whitening_filter,
+        diagnostic_output_dir=str(output_dir),
+        continue_from=str(continue_from) if continue_from is not None else None,
+        start_iter=start_iter,
     )
 
-    # --- Save outputs ---
-    np.save(lloyd_dir / "class_averages.npy", centroids_lloyd_np)
-    np.save(lloyd_dir / "assignments.npy", assignments_lloyd_np)
-    np.save(lloyd_dir / "angles.npy", angles_lloyd_np)
-    np.save(lloyd_dir / "populations.npy", populations_lloyd)
-    np.save(lloyd_dir / "recon_errors.npy", recon_errors_lloyd)
-    logger.info("Lloyd results written to %s", lloyd_dir)
-
-    np.save(hartigan_dir / "class_averages.npy", centroids_hartigan_np)
-    np.save(hartigan_dir / "assignments.npy", assignments_hartigan_np)
-    np.save(hartigan_dir / "angles.npy", angles_hartigan_np)
-    np.save(hartigan_dir / "populations.npy", populations_hartigan)
-    np.save(hartigan_dir / "recon_errors.npy", recon_errors_hartigan)
-    logger.info("Hartigan results written to %s", hartigan_dir)
-
-    logger.info("Done.")
+    # Write the resolved config after the run: a fresh fit() wipes the output
+    # directory on entry, so writing it earlier would lose it.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(output_dir / "config.yaml", "w") as f:
+        yaml.safe_dump(config.model_dump(mode="json"), f, sort_keys=False)
+    logging.info("2D classification complete. Output written to %s", output_dir)
 
 
 def main_cli() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=yaml.dump(Class2DConfig.model_json_schema(), indent=4),
+        epilog=yaml.dump(Run2DClassificationConfig.model_json_schema(), indent=4),
     )
     main(add_args(parser).parse_args())
 

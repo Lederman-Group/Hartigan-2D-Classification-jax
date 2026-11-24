@@ -18,12 +18,16 @@ dependencies = [
   "jax",
   "jaxlib",
   "numpy",
+  "pandas",
   "tqdm",
   "jaxtyping",
   "equinox",
-  "cryojax",
+  "cryojax==0.6.0rc1",
+  "cryospax==0.2.1",
   "pydantic",
-  "PyYAML"
+  "PyYAML",
+  "lineax",
+  "matplotlib",
 ]
 
 [project.optional-dependencies]
