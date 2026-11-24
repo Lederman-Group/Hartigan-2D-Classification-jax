@@ -22,6 +22,7 @@ class DatasetPreprocessor(eqx.Module):
     window_inner_radius: float
     window_outer_radius: float
     padding_factor: float
+    constant_ctf: bool
 
     def __init__(
         self,
@@ -31,6 +32,7 @@ class DatasetPreprocessor(eqx.Module):
         window_inner_radius=0.85,
         window_outer_radius=0.99,
         padding_factor=2.0,
+        constant_ctf=False,
     ):
         self.mask_radius_fraction = mask_radius_fraction
         self.mask_rolloff_width = mask_rolloff_width
@@ -38,6 +40,7 @@ class DatasetPreprocessor(eqx.Module):
         self.window_inner_radius = window_inner_radius
         self.window_outer_radius = window_outer_radius
         self.padding_factor = padding_factor
+        self.constant_ctf = constant_ctf
 
     def compute_whitening_filter(
         self,
@@ -115,11 +118,16 @@ class DatasetPreprocessor(eqx.Module):
             ).real
 
         # Compute CTFs with padded shape
-        ctfs = _compute_ctf(
-            relion_stack["parameters"]["transfer_theory"],
-            image_config,
-            n_images_in_parallel,
-        )
+        if self.constant_ctf:
+            ctfs = jnp.ones(
+                (images.shape[0], image_config.shape[0], image_config.shape[1] // 2 + 1)
+            )
+        else:
+            ctfs = _compute_ctf(
+                relion_stack["parameters"]["transfer_theory"],
+                image_config,
+                n_images_in_parallel,
+            )
 
         # Corner mask used during 2D Classification
         coordinate_grid = image_config.get_coordinate_grid(physical=False)

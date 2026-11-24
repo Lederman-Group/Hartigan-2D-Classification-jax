@@ -32,6 +32,7 @@ DEFAULT_PREPROCESSING_OPTIONS = dict(
     window_inner_radius=0.85,
     window_outer_radius=0.95,
     padding_factor=2.0,
+    constant_ctf=False,
 )
 
 DEFAULT_SE3_GRID_SEARCH_OPTIONS = dict(

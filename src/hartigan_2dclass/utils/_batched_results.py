@@ -70,6 +70,7 @@ def build_carry_from_results(
     batch_size: int = 5000,
     n_images_in_parallel: int = 200,
     downsample_box_size: int | None = None,
+    whitening_filter: Float[Array, "y_dim x_dim"] | None = None,
     computes_whitening_filter: bool = True,
     rotation_options: dict[str, Any] | None = None,
     centers_rhs: bool = False,
@@ -103,6 +104,11 @@ def build_carry_from_results(
     - `downsample_box_size`: Box size to evaluate at. `None` is full resolution.
     - `whitening_filter`: As returned by
         `DatasetPreprocessor.compute_whitening_filter`, which already streams.
+        Pass it to reuse one filter across several calls and the matching
+        `compute_kmeans_loss_in_batches`; when given, `computes_whitening_filter`
+        is ignored.
+    - `computes_whitening_filter`: Without a `whitening_filter`, compute one here
+        if `True`, or skip whitening if `False`.
     - `rotation_options`: Defaults to the package's `ROTATION_OPTIONS`.
     - `centers_rhs`: Must be `False`; `True` raises, see below.
     - `show_progress`: Show a per-batch progress bar.
@@ -122,12 +128,10 @@ def build_carry_from_results(
     if rotation_options is None:
         rotation_options = ROTATION_OPTIONS
 
-    if computes_whitening_filter:
+    if whitening_filter is None and computes_whitening_filter:
         whitening_filter = dataset_preprocessor.compute_whitening_filter(
             relion_dataset, n_images_in_parallel=n_images_in_parallel
         )
-    else:
-        whitening_filter = None
 
     n_images = len(relion_dataset)
 

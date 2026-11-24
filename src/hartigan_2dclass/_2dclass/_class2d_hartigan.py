@@ -34,6 +34,7 @@ class Hartigan2DClass(eqx.Module):
     batch_size_per_class: int | None
     toolbox: Class2DToolbox
     uses_minibatches: bool
+    n_inner_iters: int
 
     def __init__(
         self,
@@ -42,6 +43,7 @@ class Hartigan2DClass(eqx.Module):
         *,
         batch_size_per_class: int | None = None,
         uses_minibatches: bool = False,
+        n_inner_iters: int = 0,
     ):
         if uses_minibatches:
             assert batch_size_per_class is not None
@@ -52,6 +54,7 @@ class Hartigan2DClass(eqx.Module):
         self.toolbox = toolbox
         self.max_iters = max_iters
         self.uses_minibatches = uses_minibatches
+        self.n_inner_iters = n_inner_iters
 
     def fit(
         self,
@@ -107,6 +110,7 @@ class Hartigan2DClass(eqx.Module):
                 diagnostic_output_dir=diagnostic_output_dir,
                 initial_carry=initial_carry,
                 start_iter=start_iter,
+                n_inner_iters=self.n_inner_iters,
             )
         else:
             phase1_carry, n_iters = _run_2dclass_hartigan_kmeans_nobatch(
@@ -180,6 +184,7 @@ def _run_2dclass_hartigan_kmeans_minibatch(
     diagnostic_output_dir: str | None,
     initial_carry: Class2DCarry | None = None,
     start_iter: int = 0,
+    n_inner_iters: int = 0,
 ) -> tuple[Class2DCarry, int]:
     """Online Hartigan over minibatches, keeping the previous batch as context.
 
@@ -309,6 +314,15 @@ def _run_2dclass_hartigan_kmeans_minibatch(
         retained_carry = toolbox.average(
             data=retained_data, carry=retained_carry, centers_rhs=True
         )
+
+        # # --- Optional inner Hartigan passes over the new batch alone -------- #
+        # for _ in range(n_inner_iters):
+        #     retained_carry = toolbox.assign(
+        #         data=retained_data, carry=retained_carry, method="on-hartigan"
+        #     )
+        #     retained_carry = toolbox.average(
+        #         data=retained_data, carry=retained_carry, centers_rhs=True
+        #     )
 
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(

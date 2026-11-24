@@ -65,6 +65,32 @@ class DatasetSimulatorConfig(BaseModel, extra="forbid"):
         False,
         description="If True, removes the in-plane rotation from the pose.",
     )
+    rotation_distribution: Literal["uniform", "non-uniform"] = Field(
+        "uniform",
+        description="'uniform' samples rotations uniformly over SO(3). 'non-uniform' "
+        "samples a mixture: with probability vmf_alpha the viewing direction is "
+        "concentrated around vmf_mu (von Mises-Fisher-like, concentration vmf_kappa, "
+        "uniform in-plane angle), otherwise the rotation is uniform.",
+    )
+    vmf_mu: List[float] = Field(
+        [0.0, 0.0, 1.0],
+        min_length=3,
+        max_length=3,
+        description="'non-uniform' only. Preferred viewing direction (3-vector, "
+        "normalized internally).",
+    )
+    vmf_kappa: PositiveFloat = Field(
+        10.0,
+        description="'non-uniform' only. Concentration around vmf_mu; larger is "
+        "tighter.",
+    )
+    vmf_alpha: float = Field(
+        0.5,
+        ge=0.0,
+        le=1.0,
+        description="'non-uniform' only. Fraction of images drawn from the "
+        "concentrated component; the rest are uniform.",
+    )
     applies_noise: bool = Field(
         True,
         description="If True, noise will be added to the simulated images.",

@@ -18,7 +18,7 @@ import argparse
 import logging
 import pathlib
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 from typing_extensions import Literal
 
 import jax
@@ -26,7 +26,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import yaml
-from cryospax import RelionParticleDataset, RelionParticleParameterFile
+from cryospax import RelionParticleDataset
 from pydantic import (
     BaseModel,
     Field,
@@ -139,10 +139,6 @@ class Run2DClassificationConfig(BaseModel, extra="forbid"):
     path_to_relion_project: pathlib.Path = Field(
         description="Path to the RELION project directory (holds the .mrcs)."
     )
-    parameter_file_options: Dict[str, Any] = Field(
-        default_factory=lambda: {"broadcasts_image_config": False},
-        description="Options forwarded to RelionParticleParameterFile.",
-    )
 
     # I/O -- output
     diagnostic_output_dir: pathlib.Path = Field(
@@ -176,6 +172,9 @@ class Run2DClassificationConfig(BaseModel, extra="forbid"):
         "batch assigned against fixed averages collapses into the lightest class. "
         "1 is closest to online Hartigan; None reproduces that unstable single-shot "
         "batch.",
+    )
+    n_inner_iters: NonNegativeInt = Field(
+        0, description="'on-hartigan' only. Number of inner iterations per minibatch."
     )
     rng_seed: NonNegativeInt = Field(0, description="Seed for the JAX PRNG key.")
 
@@ -377,11 +376,8 @@ def main(args: argparse.Namespace) -> None:
 
     # Dataset.
     logging.info("Loading dataset from %s", config.path_to_starfile)
-    parameter_file = RelionParticleParameterFile(
-        config.path_to_starfile, options=config.parameter_file_options
-    )
-    relion_dataset = RelionParticleDataset(
-        parameter_file,
+    relion_dataset = RelionParticleDataset.load(
+        path_to_starfile=config.path_to_starfile,
         path_to_relion_project=config.path_to_relion_project,
     )
 
@@ -414,12 +410,13 @@ def main(args: argparse.Namespace) -> None:
         whitening_filter = jnp.asarray(np.load(wf_path))
 
     # Build and run the classifier.
-    # `chunk_size_per_class` only exists on the batch-Hartigan solver.
-    method_kwargs = (
-        dict(chunk_size_per_class=config.chunk_size_per_class)
-        if config.method == "b-hartigan"
-        else {}
-    )
+    # `chunk_size_per_class` only exists on the batch-Hartigan solver, and
+    # `n_inner_iters` only on the online-Hartigan solver.
+    method_kwargs = {}
+    if config.method == "b-hartigan":
+        method_kwargs = dict(chunk_size_per_class=config.chunk_size_per_class)
+    elif config.method == "on-hartigan":
+        method_kwargs = dict(n_inner_iters=config.n_inner_iters)
     class2d = METHOD_TO_CLASS[config.method](
         max_iters=config.max_iters,
         toolbox=toolbox,

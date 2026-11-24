@@ -300,7 +300,7 @@ def _particle_data(relion_dataset: RelionParticleDataset) -> pd.DataFrame:
     parameter_file = relion_dataset.parameter_file
     if hasattr(parameter_file, "particle_data"):
         return parameter_file.particle_data
-    return parameter_file.starfile_data["particles"]
+    return parameter_file.particle_data
 
 
 def _to_inplane_angle_convention(angles_in_degrees: NDArrayLike) -> NDArrayLike:

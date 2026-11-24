@@ -25,7 +25,6 @@ from ._utils import (
     append_unassigned_images,
     concat_class2d_data,
     load_carry_from_checkpoint,
-    restart_carry_for_subset,
     take_carry_images,
     take_class2d_data,
 )
@@ -209,32 +208,29 @@ def _run_2dclass_hartigan_kmeans_minibatch(
     n_images = len(relion_dataset)
 
     key_init, key_temp, key_subset = jr.split(key, 3)
-    key_subset, subkey = jr.split(key_subset)
-    retained_indices = np.asarray(
-        jr.choice(subkey, n_images, (subset_size,), replace=False)
-    )
-
-    retained_data = toolbox.extract_data(
-        relion_dataset=relion_dataset,
-        indices=retained_indices,
-        downsample_box_size=target_box_size,
-        whitening_filter=whitening_filter,
-    )
-    data = retained_data
-    subset_indices = retained_indices
 
     if initial_carry is None:
         print("Initializing class averages...")
+        key_subset, subkey = jr.split(key_subset)
+        retained_indices = np.asarray(
+            jr.choice(subkey, n_images, (subset_size,), replace=False)
+        )
+        retained_data = toolbox.extract_data(
+            relion_dataset=relion_dataset,
+            indices=retained_indices,
+            downsample_box_size=target_box_size,
+            whitening_filter=whitening_filter,
+        )
         carry = toolbox.initialize_classes(
             key=key_init,
-            data=data,
-            data_indices=subset_indices,
+            data=retained_data,
+            data_indices=retained_indices,
         )
 
         if diagnostic_output_dir is not None:
             class_avgs_as_array = convert_class_averages_to_array(
                 carry["class_averages"],
-                mask=data["mask"],
+                mask=retained_data["mask"],
             )
             plot_class_averages(
                 class_avgs_as_array,
@@ -244,21 +240,38 @@ def _run_2dclass_hartigan_kmeans_minibatch(
             )
 
         carry = toolbox.assign(
-            data=data,
+            data=retained_data,
             carry=carry,
             method="b-lloyd",
             key=key_temp,
             uncertainty=10.0,
         )
-        carry = toolbox.average(data=data, carry=carry, centers_rhs=True)
+        carry = toolbox.average(data=retained_data, carry=carry, centers_rhs=True)
     else:
         print("Continuing from a saved checkpoint...")
-        carry = restart_carry_for_subset(
-            initial_carry["class_averages"],
-            subset_indices,
-            toolbox.n_classes,
-            class_populations=initial_carry["class_populations"],
+        # Resume with the checkpoint's own batch, not a fresh one. Its
+        # `data_indices` name the particles that were retained and its per-image
+        # state is what backs its class averages, so restoring both puts the pool
+        # back exactly as the last iteration left it. Drawing a fresh batch and
+        # marking it unassigned would leave the pool with no assigned rows, and
+        # the first chunk's re-average would then rebuild every class from that
+        # one chunk -- any class the chunk happened to miss would be left empty
+        # and scored `+inf` for the rest of the run.
+        retained_indices = np.asarray(initial_carry["data_indices"])
+        if retained_indices.shape[0] != subset_size:
+            raise ValueError(
+                f"The checkpoint holds a batch of {retained_indices.shape[0]} "
+                f"images but this run uses {subset_size}. The pool assumes both "
+                f"halves are the same size, so resume with the same "
+                f"`batch_size_per_class` the checkpoint was written with."
+            )
+        retained_data = toolbox.extract_data(
+            relion_dataset=relion_dataset,
+            indices=retained_indices,
+            downsample_box_size=target_box_size,
+            whitening_filter=whitening_filter,
         )
+        carry = initial_carry
 
     n_iters = start_iter
 
