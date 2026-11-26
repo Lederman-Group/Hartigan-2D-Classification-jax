@@ -6,13 +6,13 @@
 
 
 This repository is our earlier JAX implementation. The paper results were obtained with
-[hr2d](https://github.com/DSilva27/hartigan_2dclass), a PyTorch program that combines the Hartigan
+[hr2d](https://github.com/Lederman-Group/HR2D-Hartigan-2DClassification/), a PyTorch program that combines the Hartigan
 model from this repository with tools and strategies adapted from RELION.
 
 As with HR2D, `hartigan_2dclass` reads a RELION STAR file and its particle stacks. It also includes a simulator
 that writes synthetic datasets in the same RELION format.
 
-This repository contains a more "pure" version of the implementation of Hartigan 2D Classification, using nearest neighbor interpolation for rotations by default, and no frequency marching. Although running the algorithm fully online is possible, it might take several hours per iteration for large datasets. For a more functional implementation please use [hr2d](https://github.com/DSilva27/hartigan_2dclass).
+This repository contains a more "pure" version of the implementation of Hartigan 2D Classification, using nearest neighbor interpolation for rotations by default, and no frequency marching. Although running the algorithm fully online is possible, it might take several hours per iteration for large datasets. For a more functional implementation please use [hr2d](https://github.com/Lederman-Group/HR2D-Hartigan-2DClassification/).
 
 ## Installation
 
@@ -26,7 +26,7 @@ For example, with conda:
 conda create -n hartigan2d python==3.11
 conda activate hartigan2d
 pip install -U "jax[cuda12]"   # GPU; use `pip install -U jax` for CPU only
-pip install "hartigan_2dclass @ git+https://github.com/DSilva27/hartigan_2dclassification.git"
+pip install "hartigan_2dclass @ git+https://github.com/Lederman-Group/Hartigan-2D-Classification-jax.git"
 ```
 
 See the [JAX installation guide](https://docs.jax.dev/en/latest/installation.html) for other CUDA
